@@ -30,13 +30,29 @@ import java.util.stream.Stream;
 
 public final class WorldStorage {
 
-    public record Snapshot(Set<String> dimensions, List<ManagedWorld> worlds) {
+    public record Snapshot(Set<String> dimensions, List<ManagedWorld> worlds,
+                           Set<String> startupDisabledWorlds, Set<String> pendingInitializations,
+                           Set<String> pendingWorldDeletions, Set<String> pendingDimensionDeletions) {
+
+        public Snapshot {
+            dimensions = Set.copyOf(dimensions);
+            worlds = List.copyOf(worlds);
+            startupDisabledWorlds = Set.copyOf(startupDisabledWorlds);
+            pendingInitializations = Set.copyOf(pendingInitializations);
+            pendingWorldDeletions = Set.copyOf(pendingWorldDeletions);
+            pendingDimensionDeletions = Set.copyOf(pendingDimensionDeletions);
+        }
+
+        @NotNull
+        public static Snapshot empty() {
+            return new Snapshot(Set.of(), List.of(), Set.of(), Set.of(), Set.of(), Set.of());
+        }
     }
 
     public record DiskSnapshot(Map<String, String> dimensions, Map<String, Map<String, String>> worlds) {
     }
 
-    private static final int SCHEMA_VERSION = 1;
+    private static final int SCHEMA_VERSION = 2;
 
     private final Path file;
     private final Logger logger;
@@ -54,45 +70,62 @@ public final class WorldStorage {
 
     @NotNull
     public CompletableFuture<Snapshot> load() {
-        return CompletableFuture.supplyAsync(() -> {
-            if (Files.notExists(file)) {
-                return new Snapshot(Set.of(), List.of());
-            }
-            final YamlConfiguration json = new YamlConfiguration();
-            try {
-                json.load(file.toFile());
-            } catch (final IOException | InvalidConfigurationException exception) {
-                throw new StorageException("storage.json could not be read", exception);
-            }
+        return CompletableFuture.supplyAsync(() -> readBlocking(file), executor);
+    }
 
-            final Set<String> dimensions = new HashSet<>();
-            final List<ManagedWorld> worlds = new ArrayList<>();
-            for (final Map<?, ?> dimensionEntry : json.getMapList("dimensions")) {
-                final Object rawName = dimensionEntry.get("name");
-                if (!(rawName instanceof String dimension) || dimension.isBlank()) {
-                    continue;
-                }
-                dimensions.add(dimension);
-                final Object rawWorlds = dimensionEntry.get("worlds");
-                if (!(rawWorlds instanceof List<?> worldEntries)) {
-                    continue;
-                }
-                for (final Object entry : worldEntries) {
-                    if (!(entry instanceof Map<?, ?> worldEntry)) {
-                        continue;
-                    }
-                    final Object rawWorldName = worldEntry.get("name");
-                    final Object rawType = worldEntry.get("type");
-                    if (!(rawWorldName instanceof String worldName) || !(rawType instanceof String typeName)) {
-                        continue;
-                    }
-                    WorldTypeMode.parse(typeName)
-                            .map(type -> new ManagedWorld(dimension, worldName, type))
-                            .ifPresent(worlds::add);
-                }
+    @NotNull
+    public static Snapshot readBlocking(@NotNull final Path file) {
+        if (Files.notExists(file)) {
+            return Snapshot.empty();
+        }
+        if (Files.isSymbolicLink(file)) {
+            throw new StorageException("Symbolic storage files are not supported: " + file);
+        }
+        final YamlConfiguration json = new YamlConfiguration();
+        try {
+            json.load(file.toFile());
+        } catch (final IOException | InvalidConfigurationException exception) {
+            throw new StorageException("storage.json could not be read", exception);
+        }
+
+        final Set<String> dimensions = new HashSet<>();
+        final List<ManagedWorld> worlds = new ArrayList<>();
+        final Set<String> startupDisabled = new HashSet<>();
+        final Set<String> pendingInitializations = new HashSet<>();
+        for (final Map<?, ?> dimensionEntry : json.getMapList("dimensions")) {
+            final Object rawName = dimensionEntry.get("name");
+            if (!(rawName instanceof String dimension) || dimension.isBlank()) {
+                continue;
             }
-            return new Snapshot(Set.copyOf(dimensions), List.copyOf(worlds));
-        }, executor);
+            dimensions.add(dimension);
+            final Object rawWorlds = dimensionEntry.get("worlds");
+            if (!(rawWorlds instanceof List<?> worldEntries)) {
+                continue;
+            }
+            for (final Object entry : worldEntries) {
+                if (!(entry instanceof Map<?, ?> worldEntry)) {
+                    continue;
+                }
+                final Object rawWorldName = worldEntry.get("name");
+                final Object rawType = worldEntry.get("type");
+                if (!(rawWorldName instanceof String worldName) || !(rawType instanceof String typeName)) {
+                    continue;
+                }
+                WorldTypeMode.parse(typeName).ifPresent(type -> {
+                    final ManagedWorld world = new ManagedWorld(dimension, worldName, type);
+                    worlds.add(world);
+                    if (Boolean.FALSE.equals(worldEntry.get("startupEnabled"))) {
+                        startupDisabled.add(world.lookupKey());
+                    }
+                    if (Boolean.TRUE.equals(worldEntry.get("initializationPending"))) {
+                        pendingInitializations.add(world.lookupKey());
+                    }
+                });
+            }
+        }
+        return new Snapshot(dimensions, worlds, startupDisabled, pendingInitializations,
+                Set.copyOf(json.getStringList("pendingDeletions.worlds")),
+                Set.copyOf(json.getStringList("pendingDeletions.dimensions")));
     }
 
     @NotNull
@@ -190,27 +223,19 @@ public final class WorldStorage {
 
     @NotNull
     public CompletableFuture<Void> deleteDirectory(@NotNull final Path root, @NotNull final Path target) {
-        return CompletableFuture.runAsync(() -> {
-            final Path normalizedRoot = root.toAbsolutePath().normalize();
-            final Path normalizedTarget = target.toAbsolutePath().normalize();
-            if (normalizedTarget.equals(normalizedRoot) || !normalizedTarget.startsWith(normalizedRoot)) {
-                throw new StorageException("Unsafe deletion target rejected: " + target);
-            }
-            if (Files.notExists(normalizedTarget, LinkOption.NOFOLLOW_LINKS)) {
-                return;
-            }
-            try (Stream<Path> paths = Files.walk(normalizedTarget)) {
-                for (final Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
-                    Files.delete(path);
-                }
-            } catch (final IOException exception) {
-                throw new StorageException("Directory could not be deleted: " + target, exception);
-            }
-        }, executor);
+        return CompletableFuture.runAsync(() -> deleteDirectoryBlocking(root, target), executor);
     }
 
     public void close() {
         executor.shutdown();
+        try {
+            if (!executor.awaitTermination(2L, java.util.concurrent.TimeUnit.SECONDS)) {
+                executor.shutdownNow();
+            }
+        } catch (final InterruptedException exception) {
+            executor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
     }
 
     public void logFailure(@NotNull final Throwable throwable) {
@@ -219,11 +244,18 @@ public final class WorldStorage {
     }
 
     private void write(final Snapshot snapshot) {
+        writeBlocking(file, snapshot);
+    }
+
+    public static void writeBlocking(@NotNull final Path file, @NotNull final Snapshot snapshot) {
         final String json = toJson(snapshot);
         final Path parent = file.getParent();
         final Path temporary = file.resolveSibling(file.getFileName() + ".tmp");
         try {
             Files.createDirectories(parent);
+            if (Files.isSymbolicLink(file) || Files.isSymbolicLink(temporary)) {
+                throw new IOException("Symbolic storage files are not supported: " + file);
+            }
             Files.writeString(temporary, json, StandardCharsets.UTF_8,
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
             try {
@@ -233,6 +265,48 @@ public final class WorldStorage {
             }
         } catch (final IOException exception) {
             throw new StorageException("storage.json could not be saved", exception);
+        }
+    }
+
+    public static void deleteDirectoryBlocking(@NotNull final Path root, @NotNull final Path target) {
+        final Path normalizedRoot = root.toAbsolutePath().normalize();
+        final Path normalizedTarget = target.toAbsolutePath().normalize();
+        if (normalizedTarget.equals(normalizedRoot) || !normalizedTarget.startsWith(normalizedRoot)) {
+            throw new StorageException("Unsafe deletion target rejected: " + target);
+        }
+        rejectSymbolicComponents(normalizedRoot, normalizedTarget);
+        if (Files.notExists(normalizedTarget, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        if (Files.isSymbolicLink(normalizedTarget)) {
+            throw new StorageException("Symbolic deletion target is not supported: " + target);
+        }
+        try (Stream<Path> paths = Files.walk(normalizedTarget)) {
+            for (final Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
+                if (Files.isSymbolicLink(path)) {
+                    throw new StorageException("Symbolic deletion entry is not supported: " + path);
+                }
+                Files.delete(path);
+            }
+        } catch (final IOException exception) {
+            throw new StorageException("Directory could not be deleted: " + target, exception);
+        }
+    }
+
+    private static void rejectSymbolicComponents(final Path root, final Path target) {
+        Path current = root;
+        while (current != null && current.startsWith(root) && target.startsWith(current)) {
+            if (Files.isSymbolicLink(current)) {
+                throw new StorageException("Symbolic deletion path is not supported: " + current);
+            }
+            if (current.equals(target)) {
+                return;
+            }
+            final int nextName = current.getNameCount() - root.getNameCount();
+            if (nextName < 0 || nextName >= root.relativize(target).getNameCount()) {
+                return;
+            }
+            current = current.resolve(root.relativize(target).getName(nextName));
         }
     }
 
@@ -260,11 +334,29 @@ public final class WorldStorage {
                     json.append(',');
                 }
                 json.append("{\"name\": \"").append(escape(world.name()))
-                        .append("\", \"type\": \"").append(world.type().configName()).append("\"}");
+                        .append("\", \"type\": \"").append(world.type().configName())
+                        .append("\", \"startupEnabled\": ")
+                        .append(!snapshot.startupDisabledWorlds().contains(world.lookupKey()))
+                        .append(", \"initializationPending\": ")
+                        .append(snapshot.pendingInitializations().contains(world.lookupKey())).append('}');
             }
             json.append("]}");
         }
-        return json.append("\n  ]\n}\n").toString();
+        json.append("\n  ],\n  \"pendingDeletions\": {\n    \"worlds\": [");
+        appendStringArray(json, snapshot.pendingWorldDeletions());
+        json.append("],\n    \"dimensions\": [");
+        appendStringArray(json, snapshot.pendingDimensionDeletions());
+        return json.append("]\n  }\n}\n").toString();
+    }
+
+    private static void appendStringArray(final StringBuilder json, final Set<String> values) {
+        int index = 0;
+        for (final String value : values.stream().sorted(String.CASE_INSENSITIVE_ORDER).toList()) {
+            if (index++ > 0) {
+                json.append(',');
+            }
+            json.append('\"').append(escape(value)).append('\"');
+        }
     }
 
     private static String escape(final String value) {

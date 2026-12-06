@@ -1,4 +1,4 @@
-# WorldLoader 1.0.7 - Paper 26.2
+# WorldLoader 1.0.8 - Paper/Folia 26.2
 plugin-state:
   # Persisted by /wl enable and /wl disable. Manual changes take effect after a restart.
   enabled: true
@@ -9,6 +9,7 @@ storage:
   file: "storage.json"
 
 auto-unload:
+  # Paper unloads immediately. Folia disables the dimension definition and completes the unload on restart.
   enabled: true
   idle-minutes: 5
   check-interval-seconds: 30

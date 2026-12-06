@@ -4,6 +4,7 @@ import eu.hunfeld.worldloader.WorldLoader;
 import eu.hunfeld.worldloader.config.PluginSettings;
 import eu.hunfeld.worldloader.model.ManagedWorld;
 import eu.hunfeld.worldloader.model.WorldTypeMode;
+import eu.hunfeld.worldloader.platform.PlatformScheduler;
 import eu.hunfeld.worldloader.storage.WorldStorage;
 import org.bukkit.Bukkit;
 import org.bukkit.GameRules;
@@ -14,23 +15,23 @@ import org.bukkit.World;
 import org.bukkit.WorldCreator;
 import org.bukkit.WorldType;
 import org.bukkit.entity.Player;
-import org.bukkit.scheduler.BukkitTask;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.regex.Pattern;
 
@@ -38,6 +39,7 @@ public final class WorldManager {
 
     public enum Status {
         SUCCESS,
+        RESTART_REQUIRED,
         ALREADY_EXISTS,
         ALREADY_LOADED,
         MISSING,
@@ -49,6 +51,7 @@ public final class WorldManager {
 
     public record Result(@NotNull Status status, @NotNull String actualName,
                          @Nullable ManagedWorld world, int count) {
+
         static Result of(@NotNull final Status status, @NotNull final String actualName) {
             return new Result(status, actualName, null, 0);
         }
@@ -67,59 +70,73 @@ public final class WorldManager {
     }
 
     private static final Pattern VALID_NAME = Pattern.compile("[A-Za-z0-9_-]{1,64}");
-    private static final long NEXT_TICK = 1L;
     private static final int ENABLED_FIRE_SPREAD_RADIUS = 128;
 
+    private final Object registryLock = new Object();
     private final WorldLoader plugin;
     private final WorldStorage storage;
+    private final PlatformScheduler scheduler;
     private final Path root;
     private final Map<String, String> dimensions = new ConcurrentHashMap<>();
     private final Map<String, ManagedWorld> worlds = new ConcurrentHashMap<>();
     private final Map<NamespacedKey, ManagedWorld> worldsByPaperKey = new ConcurrentHashMap<>();
     private final Map<String, String> diskDimensions = new ConcurrentHashMap<>();
     private final Map<String, Map<String, String>> diskWorlds = new ConcurrentHashMap<>();
-    private final Map<String, Long> lastEmptySince = new HashMap<>();
-    private final Set<String> loadedByPlugin = new HashSet<>();
-    private final Set<String> deleting = ConcurrentHashMap.newKeySet();
+    private final Map<String, Set<UUID>> playersByWorld = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastEmptySince = new ConcurrentHashMap<>();
+    private final Set<String> runtimeLoaded = ConcurrentHashMap.newKeySet();
+    private final Set<String> startupDisabled = ConcurrentHashMap.newKeySet();
+    private final Set<String> pendingInitializations = ConcurrentHashMap.newKeySet();
+    private final Set<String> pendingWorldDeletions = ConcurrentHashMap.newKeySet();
+    private final Set<String> pendingDimensionDeletions = ConcurrentHashMap.newKeySet();
+    private final Set<String> operations = ConcurrentHashMap.newKeySet();
+    private final Set<String> automaticallyDisabled = ConcurrentHashMap.newKeySet();
+    private final Set<String> automaticReenableRequested = ConcurrentHashMap.newKeySet();
 
     private volatile PluginSettings settings;
+    private volatile DimensionPack dimensionPack;
     private volatile boolean ready;
-    private BukkitTask idleTask;
+    private volatile PlatformScheduler.TaskHandle idleTask;
 
     public WorldManager(@NotNull final WorldLoader plugin, @NotNull final WorldStorage storage,
-                        @NotNull final PluginSettings settings, @NotNull final Path root) {
+                        @NotNull final PlatformScheduler scheduler, @NotNull final PluginSettings settings,
+                        @NotNull final Path root) {
         this.plugin = plugin;
         this.storage = storage;
+        this.scheduler = scheduler;
         this.settings = settings;
         this.root = root;
     }
 
     @NotNull
     public CompletableFuture<Void> initialize() {
-        return storage.load().thenCombine(storage.scan(root), (snapshot, disk) -> {
-            for (final String dimension : snapshot.dimensions()) {
-                if (validName(dimension)) {
-                    dimensions.putIfAbsent(lower(dimension), dimension);
-                }
+        final CompletableFuture<DimensionPack> packFuture = scheduler.supplyAsync(() -> {
+            try {
+                final DimensionPack pack = new DimensionPack(DimensionPack.activeRoot(plugin.getDataFolder().toPath()));
+                pack.ensureStructure();
+                return pack;
+            } catch (final IOException exception) {
+                throw new CompletionException(exception);
             }
-            for (final ManagedWorld world : snapshot.worlds()) {
-                if (!validName(world.dimension()) || !validName(world.name())) {
-                    plugin.getLogger().warning("Ignored invalid storage entry: " + world.id());
-                    continue;
-                }
-                dimensions.putIfAbsent(lower(world.dimension()), world.dimension());
-                worlds.putIfAbsent(world.lookupKey(), world);
-                worldsByPaperKey.putIfAbsent(paperKey(world), world);
-            }
-            diskDimensions.putAll(disk.dimensions());
-            disk.worlds().forEach((dimension, names) -> diskWorlds.put(dimension, new ConcurrentHashMap<>(names)));
-            ready = true;
-            return null;
         });
+
+        return storage.load().thenCombine(storage.scan(root), InitializationData::new)
+                .thenCombine(packFuture, (data, pack) -> {
+                    dimensionPack = pack;
+                    loadRegistry(data.snapshot(), data.disk());
+                    return null;
+                })
+                .thenCompose(ignored -> discoverRuntimeState())
+                .thenCompose(ignored -> initializeCreatedWorlds())
+                .thenRun(() -> ready = true);
     }
 
     public boolean isInitializing() {
         return !ready;
+    }
+
+    public boolean isFolia() {
+        return scheduler.isFolia();
     }
 
     @NotNull
@@ -131,11 +148,15 @@ public final class WorldManager {
         this.settings = settings;
     }
 
-    public void startIdleTask() {
-        restartIdleTask();
+    public synchronized void startIdleTask() {
+        stopIdleTask();
+        if (ready && settings.autoUnloadEnabled()) {
+            idleTask = scheduler.runGlobalAtFixedRate(this::unloadIdleWorlds,
+                    settings.checkIntervalTicks(), settings.checkIntervalTicks());
+        }
     }
 
-    public void stopIdleTask() {
+    public synchronized void stopIdleTask() {
         if (idleTask != null) {
             idleTask.cancel();
             idleTask = null;
@@ -194,8 +215,11 @@ public final class WorldManager {
 
     @NotNull
     public CompletableFuture<Result> createDimension(@NotNull final String requestedName) {
+        if (settings.isBlocked(requestedName, null)) {
+            return CompletableFuture.completedFuture(Result.of(Status.BLOCKED, requestedName));
+        }
         final String lookup = lower(requestedName);
-        synchronized (dimensions) {
+        synchronized (registryLock) {
             final String collision = dimensionCollision(lookup);
             if (collision != null) {
                 return CompletableFuture.completedFuture(Result.of(Status.ALREADY_EXISTS, collision));
@@ -204,157 +228,243 @@ public final class WorldManager {
             diskDimensions.put(lookup, requestedName);
             diskWorlds.put(lookup, new ConcurrentHashMap<>());
         }
-        return storage.createDirectory(dimensionPath(requestedName)).handle((ignored, throwable) -> {
-            if (throwable != null) {
-                dimensions.remove(lookup, requestedName);
-                diskDimensions.remove(lookup, requestedName);
-                diskWorlds.remove(lookup);
-                storage.logFailure(throwable);
-                return Result.of(Status.FAILED, requestedName);
-            }
-            saveSnapshot();
-            return Result.of(Status.SUCCESS, requestedName);
-        });
+        return storage.createDirectory(dimensionPath(requestedName))
+                .thenCompose(ignored -> saveSnapshot())
+                .handle((ignored, throwable) -> {
+                    if (throwable == null) {
+                        return Result.of(Status.SUCCESS, requestedName);
+                    }
+                    dimensions.remove(lookup, requestedName);
+                    diskDimensions.remove(lookup, requestedName);
+                    diskWorlds.remove(lookup);
+                    storage.logFailure(throwable);
+                    return Result.of(Status.FAILED, requestedName);
+                });
     }
 
     @NotNull
-    public Result createWorld(@NotNull final String requestedDimension, @NotNull final String requestedWorld,
-                              @NotNull final WorldTypeMode type) {
-        requirePrimaryThread();
+    public CompletableFuture<Result> createWorld(@NotNull final String requestedDimension,
+                                                  @NotNull final String requestedWorld,
+                                                  @NotNull final WorldTypeMode type) {
         final String dimension = dimensions.get(lower(requestedDimension));
         if (dimension == null) {
-            return Result.of(Status.MISSING, requestedDimension);
+            return CompletableFuture.completedFuture(Result.of(Status.MISSING, requestedDimension));
+        }
+        if (settings.isBlocked(dimension, requestedWorld)) {
+            return CompletableFuture.completedFuture(Result.of(Status.BLOCKED, dimension + ':' + requestedWorld));
         }
         final String worldLookup = lower(requestedWorld);
-        final String existing = worldCollision(dimension, worldLookup);
-        if (existing != null) {
-            return Result.of(Status.ALREADY_EXISTS, dimension + ':' + existing);
-        }
-
         final ManagedWorld managed = new ManagedWorld(dimension, requestedWorld, type);
-        final World world = createBukkitWorld(managed, true);
-        if (world == null) {
-            return Result.of(Status.FAILED, managed);
+        synchronized (registryLock) {
+            final String existing = worldCollision(dimension, worldLookup);
+            if (existing != null) {
+                return CompletableFuture.completedFuture(Result.of(Status.ALREADY_EXISTS, dimension + ':' + existing));
+            }
+            if (!operations.add(managed.lookupKey())) {
+                return CompletableFuture.completedFuture(Result.of(Status.FAILED, managed));
+            }
         }
-        applyCreationDefaults(world, type);
-        worlds.put(managed.lookupKey(), managed);
-        worldsByPaperKey.put(paperKey(managed), managed);
-        diskWorlds.computeIfAbsent(lower(dimension), ignored -> new ConcurrentHashMap<>())
-                .put(worldLookup, requestedWorld);
-        loadedByPlugin.add(managed.lookupKey());
-        markUsage(world);
-        saveSnapshot();
-        return Result.of(Status.SUCCESS, managed);
+
+        if (scheduler.isFolia()) {
+            registerWorld(managed);
+            pendingInitializations.add(managed.lookupKey());
+            startupDisabled.remove(managed.lookupKey());
+            return scheduler.supplyAsync(() -> {
+                        try {
+                            dimensionPack.enable(managed);
+                            return null;
+                        } catch (final IOException exception) {
+                            throw new CompletionException(exception);
+                        }
+                    })
+                    .thenCompose(ignored -> saveSnapshot())
+                    .handle((ignored, throwable) -> finishFoliaCreation(managed, throwable));
+        }
+
+        return scheduler.supplyGlobal(() -> createBukkitWorld(managed, true))
+                .thenCompose(world -> {
+                    if (world == null) {
+                        return CompletableFuture.completedFuture(Result.of(Status.FAILED, managed));
+                    }
+                    return applyCreationDefaults(world, type).thenCompose(ignored -> {
+                        registerWorld(managed);
+                        runtimeLoaded.add(managed.lookupKey());
+                        markUsage(managed.lookupKey());
+                        return saveSnapshot().thenApply(saved -> Result.of(Status.SUCCESS, managed));
+                    });
+                })
+                .exceptionally(throwable -> {
+                    storage.logFailure(throwable);
+                    return Result.of(Status.FAILED, managed);
+                })
+                .whenComplete((ignored, throwable) -> operations.remove(managed.lookupKey()));
     }
 
     @NotNull
-    public Result loadWorld(@NotNull final ManagedWorld managed) {
-        requirePrimaryThread();
-        if (deleting.contains(managed.lookupKey())) {
-            return Result.of(Status.MISSING, managed);
+    public CompletableFuture<Result> loadWorld(@NotNull final ManagedWorld managed) {
+        if (settings.isBlocked(managed.dimension(), managed.name())) {
+            return CompletableFuture.completedFuture(Result.of(Status.BLOCKED, managed));
         }
-        final World existing = getBukkitWorld(managed);
-        if (existing != null) {
-            loadedByPlugin.add(managed.lookupKey());
-            markUsage(existing);
-            return Result.of(Status.ALREADY_LOADED, managed);
+        if (pendingWorldDeletions.contains(managed.lookupKey())) {
+            return CompletableFuture.completedFuture(Result.of(Status.MISSING, managed));
         }
-        final World world = createBukkitWorld(managed, false);
-        if (world == null) {
-            return Result.of(Status.FAILED, managed);
+        if (scheduler.isFolia()) {
+            final boolean alreadyLoaded = runtimeLoaded.contains(managed.lookupKey());
+            if (!startupDisabled.contains(managed.lookupKey())) {
+                return CompletableFuture.completedFuture(Result.of(
+                        alreadyLoaded ? Status.ALREADY_LOADED : Status.RESTART_REQUIRED, managed));
+            }
+            if (!operations.add(managed.lookupKey())) {
+                return CompletableFuture.completedFuture(Result.of(Status.FAILED, managed));
+            }
+            return enableForNextStartup(managed)
+                    .thenApply(ignored -> Result.of(alreadyLoaded ? Status.ALREADY_LOADED : Status.RESTART_REQUIRED, managed))
+                    .exceptionally(throwable -> {
+                        storage.logFailure(throwable);
+                        return Result.of(Status.FAILED, managed);
+                    })
+                    .whenComplete((ignored, throwable) -> operations.remove(managed.lookupKey()));
         }
-        loadedByPlugin.add(managed.lookupKey());
-        markUsage(world);
-        return Result.of(Status.SUCCESS, managed);
+        return scheduler.supplyGlobal(() -> loadPaperWorld(managed));
     }
 
     @NotNull
-    public Result unloadWorld(@NotNull final ManagedWorld managed, final boolean automatic) {
-        requirePrimaryThread();
-        final World world = getBukkitWorld(managed);
-        if (world == null) {
-            loadedByPlugin.remove(managed.lookupKey());
-            lastEmptySince.remove(managed.lookupKey());
-            return Result.of(Status.SUCCESS, managed);
+    public CompletableFuture<Result> unloadWorld(@NotNull final ManagedWorld managed, final boolean automatic) {
+        if (settings.isBlocked(managed.dimension(), managed.name())) {
+            return CompletableFuture.completedFuture(Result.of(Status.BLOCKED, managed));
         }
-        if (!world.getPlayers().isEmpty()) {
-            return Result.of(Status.IN_USE, managed);
+        if (scheduler.isFolia()) {
+            if (startupDisabled.contains(managed.lookupKey())) {
+                return CompletableFuture.completedFuture(Result.of(
+                        runtimeLoaded.contains(managed.lookupKey()) ? Status.RESTART_REQUIRED : Status.SUCCESS, managed));
+            }
+            if (!operations.add(managed.lookupKey())) {
+                return CompletableFuture.completedFuture(Result.of(Status.FAILED, managed));
+            }
+            if (automatic) {
+                automaticallyDisabled.add(managed.lookupKey());
+            }
+            return disableForNextStartup(managed)
+                    .thenCompose(ignored -> {
+                        if (automatic && (hasPlayers(managed.lookupKey())
+                                || automaticReenableRequested.remove(managed.lookupKey()))) {
+                            return enableForNextStartup(managed)
+                                    .thenApply(enabled -> {
+                                        automaticallyDisabled.remove(managed.lookupKey());
+                                        return Result.of(Status.IN_USE, managed);
+                                    });
+                        }
+                        return CompletableFuture.completedFuture(Result.of(
+                                runtimeLoaded.contains(managed.lookupKey())
+                                        ? Status.RESTART_REQUIRED : Status.SUCCESS, managed));
+                    })
+                    .exceptionally(throwable -> {
+                        storage.logFailure(throwable);
+                        return Result.of(Status.FAILED, managed);
+                    })
+                    .whenComplete((result, throwable) -> {
+                        operations.remove(managed.lookupKey());
+                        if (automatic && (throwable != null || result == null || result.status() == Status.FAILED)) {
+                            automaticallyDisabled.remove(managed.lookupKey());
+                            automaticReenableRequested.remove(managed.lookupKey());
+                        }
+                    });
         }
-        final boolean save = !automatic || settings.saveBeforeUnload();
-        if (!Bukkit.unloadWorld(world, save)) {
-            return Result.of(Status.FAILED, managed);
-        }
-        loadedByPlugin.remove(managed.lookupKey());
-        lastEmptySince.remove(managed.lookupKey());
-        return Result.of(Status.SUCCESS, managed);
+        return scheduler.supplyGlobal(() -> unloadPaperWorld(managed, automatic));
     }
 
     @NotNull
-    public Result unloadDimension(@NotNull final String requestedDimension) {
-        requirePrimaryThread();
+    public CompletableFuture<Result> unloadDimension(@NotNull final String requestedDimension) {
         final String dimension = dimensions.get(lower(requestedDimension));
         if (dimension == null) {
-            return Result.of(Status.MISSING, requestedDimension);
+            return CompletableFuture.completedFuture(Result.of(Status.MISSING, requestedDimension));
         }
-        final List<ManagedWorld> contained = worlds.values().stream()
-                .filter(world -> world.dimension().equalsIgnoreCase(dimension)).toList();
-        for (final ManagedWorld managed : contained) {
-            final World world = getBukkitWorld(managed);
-            if (world != null && !world.getPlayers().isEmpty()) {
-                return new Result(Status.IN_USE, dimension, null, 0);
-            }
+        final Optional<String> blocked = blockedTargetInDimension(dimension);
+        if (blocked.isPresent()) {
+            return CompletableFuture.completedFuture(Result.of(Status.BLOCKED, blocked.get()));
         }
-        int unloaded = 0;
-        for (final ManagedWorld managed : contained) {
-            if (getBukkitWorld(managed) != null) {
-                final Result result = unloadWorld(managed, false);
-                if (result.status() != Status.SUCCESS) {
-                    return new Result(Status.FAILED, dimension, null, unloaded);
-                }
-                unloaded++;
-            }
+        final List<ManagedWorld> contained = worldsIn(dimension);
+        if (scheduler.isFolia()) {
+            final Set<String> previouslyDisabled = contained.stream().map(ManagedWorld::lookupKey)
+                    .filter(startupDisabled::contains).collect(java.util.stream.Collectors.toUnmodifiableSet());
+            return scheduler.supplyAsync(() -> {
+                        try {
+                            for (final ManagedWorld world : contained) {
+                                if (!settings.isBlocked(world.dimension(), world.name())) {
+                                    dimensionPack.disable(world);
+                                }
+                            }
+                            contained.forEach(world -> startupDisabled.add(world.lookupKey()));
+                            return null;
+                        } catch (final IOException exception) {
+                            throw new CompletionException(exception);
+                        }
+                    })
+                    .thenCompose(ignored -> saveSnapshot())
+                    .whenComplete((ignored, throwable) -> {
+                        if (throwable != null) {
+                            restoreStartupState(contained, previouslyDisabled);
+                        }
+                    })
+                    .thenApply(ignored -> new Result(Status.RESTART_REQUIRED, dimension, null,
+                            (int) contained.stream().filter(this::isLoaded).count()))
+                    .exceptionally(throwable -> {
+                        storage.logFailure(throwable);
+                        return Result.of(Status.FAILED, dimension);
+                    });
         }
-        return new Result(Status.SUCCESS, dimension, null, unloaded);
+        return scheduler.supplyGlobal(() -> unloadPaperDimension(dimension, contained));
     }
 
     @NotNull
-    public CompletableFuture<Optional<Location>> teleportLocation(@NotNull final ManagedWorld managed) {
-        requirePrimaryThread();
-        final World world = getBukkitWorld(managed);
-        if (world == null) {
-            return CompletableFuture.completedFuture(Optional.empty());
-        }
-        final Location spawn = world.getSpawnLocation();
-        if (!settings.safeSpawn() || managed.type() == WorldTypeMode.AIR) {
-            return CompletableFuture.completedFuture(Optional.of(center(spawn)));
-        }
-        return world.getChunkAtAsync(spawn).thenApply(ignored -> {
-            final int y = world.getHighestBlockYAt(spawn.getBlockX(), spawn.getBlockZ()) + 1;
-            return Optional.of(center(new Location(world, spawn.getX(), y, spawn.getZ(), spawn.getYaw(), spawn.getPitch())));
+    public CompletableFuture<Boolean> teleport(@NotNull final Player player, @NotNull final ManagedWorld managed) {
+        return teleportLocation(managed).thenCompose(destination -> {
+            if (destination.isEmpty()) {
+                return CompletableFuture.completedFuture(false);
+            }
+            return scheduler.supplyEntity(player, () -> player.teleportAsync(destination.get())).thenCompose(value -> value);
         });
     }
 
-    private Location center(final Location location) {
-        if (settings.centerOnBlock()) {
-            location.setX(location.getBlockX() + 0.5D);
-            location.setZ(location.getBlockZ() + 0.5D);
+    public void playerEnteredWorld(@NotNull final Player player) {
+        final ManagedWorld managed = byBukkitWorld(player.getWorld());
+        if (managed == null) {
+            return;
         }
-        return location;
+        final String key = managed.lookupKey();
+        runtimeLoaded.add(key);
+        playersByWorld.computeIfAbsent(key, ignored -> ConcurrentHashMap.newKeySet()).add(player.getUniqueId());
+        lastEmptySince.remove(key);
+        if (scheduler.isFolia() && plugin.isOperational() && automaticallyDisabled.contains(key)) {
+            if (!operations.add(key)) {
+                automaticReenableRequested.add(key);
+                return;
+            }
+            enableForNextStartup(managed).whenComplete((ignored, throwable) -> {
+                operations.remove(key);
+                if (throwable != null) {
+                    storage.logFailure(throwable);
+                } else {
+                    automaticallyDisabled.remove(key);
+                }
+            });
+        }
     }
 
-    public void playerLeftWorld(@NotNull final World world) {
-        Bukkit.getScheduler().runTaskLater(plugin, () -> markUsage(world), NEXT_TICK);
-    }
-
-    public void playerEnteredWorld(@NotNull final World world) {
+    public void playerLeftWorld(@NotNull final UUID playerId, @NotNull final World world) {
         final ManagedWorld managed = byBukkitWorld(world);
-        if (managed != null) {
-            lastEmptySince.remove(managed.lookupKey());
+        if (managed == null) {
+            return;
         }
+        final Set<UUID> players = playersByWorld.get(managed.lookupKey());
+        if (players != null) {
+            players.remove(playerId);
+        }
+        markUsage(managed.lookupKey());
     }
 
     public boolean isLoaded(@NotNull final ManagedWorld world) {
-        return getBukkitWorld(world) != null;
+        return runtimeLoaded.contains(world.lookupKey());
     }
 
     @NotNull
@@ -394,134 +504,186 @@ public final class WorldManager {
     @NotNull
     public CompletableFuture<Result> importDimension(@NotNull final String requestedDimension,
                                                      @NotNull final WorldTypeMode type) {
+        if (settings.isBlocked(requestedDimension, null)) {
+            return CompletableFuture.completedFuture(Result.of(Status.BLOCKED, requestedDimension));
+        }
         final String lookup = lower(requestedDimension);
         return storage.scan(root).thenCompose(disk -> {
-            diskDimensions.putAll(disk.dimensions());
-            disk.worlds().forEach((dimension, names) ->
-                    diskWorlds.put(dimension, new ConcurrentHashMap<>(names)));
-            if (!disk.dimensions().containsKey(lookup)) {
-                diskDimensions.remove(lookup);
-                diskWorlds.remove(lookup);
-            }
+            refreshDiskCache(disk);
             final String actualDimension = diskDimensions.get(lookup);
             if (actualDimension == null) {
                 return CompletableFuture.completedFuture(Result.of(Status.MISSING, requestedDimension));
             }
-            return storage.scanWorldNames(root.resolve(actualDimension), settings.requireLevelDat()).handle((names, throwable) -> {
-                if (throwable != null) {
-                    storage.logFailure(throwable);
-                    return Result.of(Status.FAILED, actualDimension);
-                }
-                int imported = 0;
-                synchronized (dimensions) {
-                    for (final String name : names) {
-                        if (!validName(name) || settings.isBlocked(actualDimension, name)) {
-                            continue;
-                        }
-                        final ManagedWorld managed = new ManagedWorld(actualDimension, name, type);
-                        if (worlds.putIfAbsent(managed.lookupKey(), managed) == null) {
-                            worldsByPaperKey.put(paperKey(managed), managed);
-                            imported++;
-                        }
-                    }
-                    if (imported > 0) {
-                        dimensions.putIfAbsent(lookup, actualDimension);
-                    }
-                }
-                if (imported > 0) {
-                    saveSnapshot();
-                    return new Result(Status.SUCCESS, actualDimension, null, imported);
-                }
-                return new Result(Status.EMPTY, actualDimension, null, 0);
-            });
+            return storage.scanWorldNames(root.resolve(actualDimension), settings.requireLevelDat())
+                    .thenCompose(names -> registerImportedWorlds(actualDimension, names, type));
         }).exceptionally(throwable -> {
             storage.logFailure(throwable);
             return Result.of(Status.FAILED, requestedDimension);
         });
     }
+
     @NotNull
     public CompletableFuture<Result> deleteWorld(@NotNull final ManagedWorld managed) {
-        requirePrimaryThread();
-        if (!deleting.add(managed.lookupKey())) {
+        if (settings.isBlocked(managed.dimension(), managed.name())) {
+            return CompletableFuture.completedFuture(Result.of(Status.BLOCKED, managed));
+        }
+        if (!operations.add(managed.lookupKey())) {
             return CompletableFuture.completedFuture(Result.of(Status.FAILED, managed));
         }
-        if (!evacuateAndUnload(List.of(managed), false)) {
-            deleting.remove(managed.lookupKey());
-            return CompletableFuture.completedFuture(Result.of(Status.IN_USE, managed));
+        if (scheduler.isFolia()) {
+            final boolean wasLoaded = runtimeLoaded.contains(managed.lookupKey());
+            final boolean wasStartupDisabled = startupDisabled.contains(managed.lookupKey());
+            final boolean wasPendingInitialization = pendingInitializations.contains(managed.lookupKey());
+            unregisterWorld(managed);
+            pendingWorldDeletions.add(managed.lookupKey());
+            startupDisabled.remove(managed.lookupKey());
+            pendingInitializations.remove(managed.lookupKey());
+            return scheduler.supplyAsync(() -> {
+                        try {
+                            dimensionPack.disable(managed);
+                            return null;
+                        } catch (final IOException exception) {
+                            throw new CompletionException(exception);
+                        }
+                    })
+                    .thenCompose(ignored -> saveSnapshot())
+                    .thenApply(ignored -> Result.of(Status.RESTART_REQUIRED, managed))
+                    .exceptionally(throwable -> {
+                        pendingWorldDeletions.remove(managed.lookupKey());
+                        registerWorld(managed);
+                        if (wasLoaded) {
+                            runtimeLoaded.add(managed.lookupKey());
+                        }
+                        if (wasStartupDisabled) {
+                            startupDisabled.add(managed.lookupKey());
+                        } else {
+                            startupDisabled.remove(managed.lookupKey());
+                            try {
+                                dimensionPack.enable(managed);
+                            } catch (final IOException cleanupFailure) {
+                                plugin.getLogger().log(Level.WARNING,
+                                        "Could not restore the dimension definition for " + managed.id(), cleanupFailure);
+                            }
+                        }
+                        if (wasPendingInitialization) {
+                            pendingInitializations.add(managed.lookupKey());
+                        }
+                        storage.logFailure(throwable);
+                        return Result.of(Status.FAILED, managed);
+                    })
+                    .whenComplete((ignored, throwable) -> operations.remove(managed.lookupKey()));
         }
-        return storage.deleteDirectory(root, worldPath(managed)).handle((ignored, throwable) -> {
-            deleting.remove(managed.lookupKey());
-            if (throwable != null) {
-                storage.logFailure(throwable);
-                return Result.of(Status.FAILED, managed);
+        return evacuateAndUnload(List.of(managed), false).thenCompose(evacuated -> {
+            if (!evacuated) {
+                return CompletableFuture.completedFuture(Result.of(Status.IN_USE, managed));
             }
-            worlds.remove(managed.lookupKey(), managed);
-            worldsByPaperKey.remove(paperKey(managed), managed);
-            final Map<String, String> names = diskWorlds.get(lower(managed.dimension()));
-            if (names != null) {
-                names.remove(lower(managed.name()));
-            }
-            saveSnapshot();
-            return Result.of(Status.SUCCESS, managed);
-        });
+            return storage.deleteDirectory(root, worldPath(managed))
+                    .thenCompose(ignored -> scheduler.supplyAsync(() -> {
+                        try {
+                            dimensionPack.delete(managed.dimension(), managed.name());
+                            return null;
+                        } catch (final IOException exception) {
+                            throw new CompletionException(exception);
+                        }
+                    }))
+                    .thenRun(() -> unregisterWorld(managed))
+                    .thenCompose(ignored -> saveSnapshot())
+                    .thenApply(ignored -> Result.of(Status.SUCCESS, managed));
+        }).exceptionally(throwable -> {
+            storage.logFailure(throwable);
+            return Result.of(Status.FAILED, managed);
+        }).whenComplete((ignored, throwable) -> operations.remove(managed.lookupKey()));
     }
 
     @NotNull
     public CompletableFuture<Result> deleteDimension(@NotNull final String requestedDimension) {
-        requirePrimaryThread();
         final String dimension = dimensions.get(lower(requestedDimension));
         if (dimension == null) {
             return CompletableFuture.completedFuture(Result.of(Status.MISSING, requestedDimension));
         }
-        final List<ManagedWorld> contained = worlds.values().stream()
-                .filter(world -> world.dimension().equalsIgnoreCase(dimension)).toList();
-        final List<String> keys = contained.stream().map(ManagedWorld::lookupKey).toList();
-        if (keys.stream().anyMatch(deleting::contains)) {
+        final Optional<String> blocked = blockedTargetInDimension(dimension);
+        if (blocked.isPresent()) {
+            return CompletableFuture.completedFuture(Result.of(Status.BLOCKED, blocked.get()));
+        }
+        final String dimensionKey = lower(dimension);
+        if (!operations.add("dimension:" + dimensionKey)) {
             return CompletableFuture.completedFuture(Result.of(Status.FAILED, dimension));
         }
-        deleting.addAll(keys);
-        return storage.scan(root).thenCompose(disk -> {
-            final String dimensionKey = lower(dimension);
-            final Map<String, String> scannedWorlds = disk.worlds().get(dimensionKey);
-            if (scannedWorlds == null) {
-                diskWorlds.remove(dimensionKey);
-            } else {
-                diskWorlds.put(dimensionKey, new ConcurrentHashMap<>(scannedWorlds));
+        final List<ManagedWorld> contained = worldsIn(dimension);
+        if (scheduler.isFolia()) {
+            final Set<String> previouslyLoaded = contained.stream().map(ManagedWorld::lookupKey)
+                    .filter(runtimeLoaded::contains).collect(java.util.stream.Collectors.toUnmodifiableSet());
+            final Set<String> previouslyDisabled = contained.stream().map(ManagedWorld::lookupKey)
+                    .filter(startupDisabled::contains).collect(java.util.stream.Collectors.toUnmodifiableSet());
+            final Set<String> previouslyPending = contained.stream().map(ManagedWorld::lookupKey)
+                    .filter(pendingInitializations::contains).collect(java.util.stream.Collectors.toUnmodifiableSet());
+            contained.forEach(this::unregisterWorld);
+            dimensions.remove(dimensionKey, dimension);
+            diskDimensions.remove(dimensionKey);
+            diskWorlds.remove(dimensionKey);
+            pendingDimensionDeletions.add(dimensionKey);
+            startupDisabled.removeIf(key -> key.startsWith(dimensionKey + ':'));
+            pendingInitializations.removeIf(key -> key.startsWith(dimensionKey + ':'));
+            return scheduler.supplyAsync(() -> {
+                        try {
+                            for (final ManagedWorld world : contained) {
+                                dimensionPack.disable(world);
+                            }
+                            return null;
+                        } catch (final IOException exception) {
+                            throw new CompletionException(exception);
+                        }
+                    })
+                    .thenCompose(ignored -> saveSnapshot())
+                    .thenApply(ignored -> new Result(Status.RESTART_REQUIRED, dimension, null, contained.size()))
+                    .exceptionally(throwable -> {
+                        dimensions.put(dimensionKey, dimension);
+                        diskDimensions.put(dimensionKey, dimension);
+                        contained.forEach(this::registerWorld);
+                        runtimeLoaded.addAll(previouslyLoaded);
+                        startupDisabled.addAll(previouslyDisabled);
+                        pendingInitializations.addAll(previouslyPending);
+                        for (final ManagedWorld world : contained) {
+                            if (!previouslyDisabled.contains(world.lookupKey())) {
+                                try {
+                                    dimensionPack.enable(world);
+                                } catch (final IOException cleanupFailure) {
+                                    plugin.getLogger().log(Level.WARNING,
+                                            "Could not restore the dimension definition for " + world.id(), cleanupFailure);
+                                }
+                            }
+                        }
+                        pendingDimensionDeletions.remove(dimensionKey);
+                        storage.logFailure(throwable);
+                        return Result.of(Status.FAILED, dimension);
+                    })
+                    .whenComplete((ignored, throwable) -> operations.remove("dimension:" + dimensionKey));
+        }
+        return evacuateAndUnload(contained, false).thenCompose(evacuated -> {
+            if (!evacuated) {
+                return CompletableFuture.completedFuture(Result.of(Status.IN_USE, dimension));
             }
-            final Optional<String> blocked = blockedTargetInDimension(dimension);
-            if (blocked.isPresent()) {
-                removeDeleting(keys);
-                return CompletableFuture.completedFuture(Result.of(Status.BLOCKED, blocked.get()));
-            }
-            return onMain(() -> evacuateAndUnload(contained, false)
-                    ? Result.of(Status.SUCCESS, dimension)
-                    : Result.of(Status.IN_USE, dimension));
-        }).thenCompose(preparation -> {
-            if (preparation.status() != Status.SUCCESS) {
-                removeDeleting(keys);
-                return CompletableFuture.completedFuture(preparation);
-            }
-            return storage.deleteDirectory(root, dimensionPath(dimension)).handle((ignored, throwable) -> {
-                removeDeleting(keys);
-                if (throwable != null) {
-                    storage.logFailure(throwable);
-                    return Result.of(Status.FAILED, dimension);
-                }
-                contained.forEach(world -> {
-                    worlds.remove(world.lookupKey(), world);
-                    worldsByPaperKey.remove(paperKey(world), world);
-                });
-                dimensions.remove(lower(dimension), dimension);
-                diskDimensions.remove(lower(dimension));
-                diskWorlds.remove(lower(dimension));
-                saveSnapshot();
-                return new Result(Status.SUCCESS, dimension, null, contained.size());
-            });
+            return storage.deleteDirectory(root, dimensionPath(dimension))
+                    .thenCompose(ignored -> scheduler.supplyAsync(() -> {
+                        try {
+                            dimensionPack.deleteDimension(dimension);
+                            return null;
+                        } catch (final IOException exception) {
+                            throw new CompletionException(exception);
+                        }
+                    }))
+                    .thenRun(() -> {
+                        contained.forEach(this::unregisterWorld);
+                        dimensions.remove(dimensionKey, dimension);
+                        diskDimensions.remove(dimensionKey);
+                        diskWorlds.remove(dimensionKey);
+                    })
+                    .thenCompose(ignored -> saveSnapshot())
+                    .thenApply(ignored -> new Result(Status.SUCCESS, dimension, null, contained.size()));
         }).exceptionally(throwable -> {
-            removeDeleting(keys);
             storage.logFailure(throwable);
             return Result.of(Status.FAILED, dimension);
-        });
+        }).whenComplete((ignored, throwable) -> operations.remove("dimension:" + dimensionKey));
     }
 
     @NotNull
@@ -530,20 +692,452 @@ public final class WorldManager {
     }
 
     @NotNull
-    public Result unloadAllLoadedWorlds() {
-        requirePrimaryThread();
-        final List<ManagedWorld> loadedWorlds = loadedByPlugin.stream()
-                .map(worlds::get)
-                .filter(java.util.Objects::nonNull)
+    public CompletableFuture<Result> unloadAllLoadedWorlds() {
+        final List<ManagedWorld> loaded = worlds.values().stream()
+                .filter(this::isLoaded)
+                .filter(world -> !settings.isBlocked(world.dimension(), world.name()))
                 .sorted(Comparator.comparing(ManagedWorld::id, String.CASE_INSENSITIVE_ORDER))
                 .toList();
-        if (!evacuateAndUnload(loadedWorlds, true)) {
-            return new Result(Status.FAILED, "worldloader", null, 0);
+        if (scheduler.isFolia()) {
+            final Set<String> previouslyDisabled = loaded.stream().map(ManagedWorld::lookupKey)
+                    .filter(startupDisabled::contains).collect(java.util.stream.Collectors.toUnmodifiableSet());
+            return scheduler.supplyAsync(() -> {
+                        try {
+                            for (final ManagedWorld world : loaded) {
+                                dimensionPack.disable(world);
+                            }
+                            loaded.forEach(world -> startupDisabled.add(world.lookupKey()));
+                            return null;
+                        } catch (final IOException exception) {
+                            throw new CompletionException(exception);
+                        }
+                    })
+                    .thenCompose(ignored -> saveSnapshot())
+                    .whenComplete((ignored, throwable) -> {
+                        if (throwable != null) {
+                            restoreStartupState(loaded, previouslyDisabled);
+                        }
+                    })
+                    .thenApply(ignored -> new Result(Status.RESTART_REQUIRED, "worldloader", null, loaded.size()))
+                    .exceptionally(throwable -> {
+                        storage.logFailure(throwable);
+                        return Result.of(Status.FAILED, "worldloader");
+                    });
         }
-        return new Result(Status.SUCCESS, "worldloader", null, loadedWorlds.size());
+        return evacuateAndUnload(loaded, true).thenApply(success -> new Result(
+                success ? Status.SUCCESS : Status.FAILED, "worldloader", null, success ? loaded.size() : 0));
+    }
+
+    private void loadRegistry(final WorldStorage.Snapshot snapshot, final WorldStorage.DiskSnapshot disk) {
+        for (final String dimension : snapshot.dimensions()) {
+            if (validName(dimension)) {
+                dimensions.putIfAbsent(lower(dimension), dimension);
+            }
+        }
+        for (final ManagedWorld world : snapshot.worlds()) {
+            if (!validName(world.dimension()) || !validName(world.name())) {
+                plugin.getLogger().warning("Ignored invalid storage entry: " + world.id());
+                continue;
+            }
+            dimensions.putIfAbsent(lower(world.dimension()), world.dimension());
+            registerWorld(world);
+        }
+        startupDisabled.addAll(snapshot.startupDisabledWorlds());
+        pendingInitializations.addAll(snapshot.pendingInitializations());
+        pendingWorldDeletions.addAll(snapshot.pendingWorldDeletions());
+        pendingDimensionDeletions.addAll(snapshot.pendingDimensionDeletions());
+        refreshDiskCache(disk);
+    }
+
+    private CompletableFuture<Void> discoverRuntimeState() {
+        return scheduler.supplyGlobal(() -> {
+            for (final World world : Bukkit.getWorlds()) {
+                final ManagedWorld managed = byBukkitWorld(world);
+                if (managed != null) {
+                    runtimeLoaded.add(managed.lookupKey());
+                }
+            }
+            return List.copyOf(Bukkit.getOnlinePlayers());
+        }).thenCompose(players -> {
+            final List<CompletableFuture<Void>> tracking = players.stream()
+                    .map(player -> scheduler.<Void>supplyEntity(player, () -> {
+                        playerEnteredWorld(player);
+                        return null;
+                    }))
+                    .toList();
+            return CompletableFuture.allOf(tracking.toArray(CompletableFuture[]::new));
+        }).thenRun(() -> runtimeLoaded.forEach(this::markUsage));
+    }
+
+    private CompletableFuture<Void> initializeCreatedWorlds() {
+        final List<CompletableFuture<Void>> initializations = new ArrayList<>();
+        for (final String key : List.copyOf(pendingInitializations)) {
+            final ManagedWorld managed = worlds.get(key);
+            if (managed == null || !runtimeLoaded.contains(key)) {
+                continue;
+            }
+            final CompletableFuture<Void> initialization = scheduler.supplyGlobal(() -> getBukkitWorld(managed))
+                    .thenCompose(world -> world == null
+                            ? CompletableFuture.completedFuture(null)
+                            : applyCreationDefaults(world, managed.type()))
+                    .thenRun(() -> pendingInitializations.remove(key));
+            initializations.add(initialization);
+        }
+        if (initializations.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return CompletableFuture.allOf(initializations.toArray(CompletableFuture[]::new))
+                .thenCompose(ignored -> saveSnapshot());
+    }
+
+    private CompletableFuture<Void> applyCreationDefaults(final World world, final WorldTypeMode type) {
+        return scheduler.supplyGlobal(() -> {
+            world.setGameRule(GameRules.RANDOM_TICK_SPEED, settings.randomTickSpeed());
+            world.setGameRule(GameRules.FIRE_SPREAD_RADIUS_AROUND_PLAYER,
+                    settings.fireSpread() ? ENABLED_FIRE_SPREAD_RADIUS : 0);
+            world.setGameRule(GameRules.SPAWN_MOBS, settings.mobSpawning());
+            world.setGameRule(GameRules.ADVANCE_TIME, settings.daylightCycle());
+            world.setGameRule(GameRules.ADVANCE_WEATHER, settings.weatherCycle());
+            world.setStorm(false);
+            world.setThundering(false);
+            if (type != WorldTypeMode.AIR || !settings.airPlatformEnabled()) {
+                return null;
+            }
+            final int y = Math.clamp(settings.airPlatformY(), world.getMinHeight() + 1, world.getMaxHeight() - 2);
+            return new Location(world, 0.5D, y + 1.0D, 0.5D);
+        }).thenCompose(platform -> {
+            if (platform == null) {
+                return CompletableFuture.completedFuture(null);
+            }
+            return scheduler.supplyRegion(platform, () -> world.getChunkAtAsync(platform)).thenCompose(value -> value)
+                    .thenCompose(ignored -> scheduler.supplyRegion(platform, () -> {
+                        Material material = Material.matchMaterial(settings.airPlatformMaterial());
+                        if (material == null || !material.isBlock() || material.isAir()) {
+                            material = Material.GLASS;
+                        }
+                        final int radius = settings.airPlatformRadius();
+                        final int y = platform.getBlockY() - 1;
+                        for (int x = -radius; x <= radius; x++) {
+                            for (int z = -radius; z <= radius; z++) {
+                                world.getBlockAt(x, y, z).setType(material, false);
+                            }
+                        }
+                        return null;
+                    }))
+                    .thenCompose(ignored -> scheduler.supplyGlobal(() -> {
+                        world.setSpawnLocation(0, platform.getBlockY(), 0);
+                        return null;
+                    }));
+        });
+    }
+
+    private CompletableFuture<Optional<Location>> teleportLocation(final ManagedWorld managed) {
+        return scheduler.supplyGlobal(() -> {
+            final World world = getBukkitWorld(managed);
+            return world == null ? null : world.getSpawnLocation();
+        }).thenCompose(spawn -> {
+            if (spawn == null) {
+                return CompletableFuture.completedFuture(Optional.empty());
+            }
+            if (!settings.safeSpawn() || managed.type() == WorldTypeMode.AIR) {
+                return CompletableFuture.completedFuture(Optional.of(center(spawn)));
+            }
+            return scheduler.supplyRegion(spawn, () -> spawn.getWorld().getChunkAtAsync(spawn)).thenCompose(value -> value)
+                    .thenCompose(ignored -> scheduler.supplyRegion(spawn, () -> {
+                        final World world = spawn.getWorld();
+                        final int y = world.getHighestBlockYAt(spawn.getBlockX(), spawn.getBlockZ()) + 1;
+                        return Optional.of(center(new Location(world, spawn.getX(), y, spawn.getZ(),
+                                spawn.getYaw(), spawn.getPitch())));
+                    }));
+        });
+    }
+
+    private Location center(final Location source) {
+        final Location location = source.clone();
+        if (settings.centerOnBlock()) {
+            location.setX(location.getBlockX() + 0.5D);
+            location.setZ(location.getBlockZ() + 0.5D);
+        }
+        return location;
+    }
+
+    private Result finishFoliaCreation(final ManagedWorld managed, final Throwable throwable) {
+        operations.remove(managed.lookupKey());
+        if (throwable == null) {
+            return Result.of(Status.RESTART_REQUIRED, managed);
+        }
+        unregisterWorld(managed);
+        pendingInitializations.remove(managed.lookupKey());
+        try {
+            dimensionPack.delete(managed.dimension(), managed.name());
+        } catch (final IOException cleanupFailure) {
+            plugin.getLogger().log(Level.WARNING,
+                    "Could not roll back the dimension definition for " + managed.id(), cleanupFailure);
+        }
+        storage.logFailure(throwable);
+        return Result.of(Status.FAILED, managed);
+    }
+
+    private CompletableFuture<Void> enableForNextStartup(final ManagedWorld managed) {
+        final boolean wasDisabled = startupDisabled.contains(managed.lookupKey());
+        return scheduler.supplyAsync(() -> {
+            try {
+                dimensionPack.enable(managed);
+                startupDisabled.remove(managed.lookupKey());
+                return null;
+            } catch (final IOException exception) {
+                throw new CompletionException(exception);
+            }
+        }).thenCompose(ignored -> saveSnapshot()).whenComplete((ignored, throwable) -> {
+            if (throwable == null || !wasDisabled) {
+                return;
+            }
+            startupDisabled.add(managed.lookupKey());
+            try {
+                dimensionPack.disable(managed);
+            } catch (final IOException rollbackFailure) {
+                plugin.getLogger().log(Level.WARNING,
+                        "Could not roll back the startup state for " + managed.id(), rollbackFailure);
+            }
+        });
+    }
+
+    private CompletableFuture<Void> disableForNextStartup(final ManagedWorld managed) {
+        final boolean wasDisabled = startupDisabled.contains(managed.lookupKey());
+        return scheduler.supplyAsync(() -> {
+            try {
+                dimensionPack.disable(managed);
+                startupDisabled.add(managed.lookupKey());
+                return null;
+            } catch (final IOException exception) {
+                throw new CompletionException(exception);
+            }
+        }).thenCompose(ignored -> saveSnapshot()).whenComplete((ignored, throwable) -> {
+            if (throwable == null || wasDisabled) {
+                return;
+            }
+            startupDisabled.remove(managed.lookupKey());
+            try {
+                dimensionPack.enable(managed);
+            } catch (final IOException rollbackFailure) {
+                plugin.getLogger().log(Level.WARNING,
+                        "Could not roll back the startup state for " + managed.id(), rollbackFailure);
+            }
+        });
+    }
+
+    private Result loadPaperWorld(final ManagedWorld managed) {
+        requireGlobalThread();
+        final World existing = getBukkitWorld(managed);
+        if (existing != null) {
+            runtimeLoaded.add(managed.lookupKey());
+            markUsage(managed.lookupKey());
+            return Result.of(Status.ALREADY_LOADED, managed);
+        }
+        final World world = createBukkitWorld(managed, false);
+        if (world == null) {
+            return Result.of(Status.FAILED, managed);
+        }
+        runtimeLoaded.add(managed.lookupKey());
+        markUsage(managed.lookupKey());
+        return Result.of(Status.SUCCESS, managed);
+    }
+
+    private Result unloadPaperWorld(final ManagedWorld managed, final boolean automatic) {
+        requireGlobalThread();
+        final World world = getBukkitWorld(managed);
+        if (world == null) {
+            clearRuntimeState(managed.lookupKey());
+            return Result.of(Status.SUCCESS, managed);
+        }
+        if (!world.getPlayers().isEmpty()) {
+            return Result.of(Status.IN_USE, managed);
+        }
+        final boolean save = !automatic || settings.saveBeforeUnload();
+        if (!Bukkit.unloadWorld(world, save)) {
+            return Result.of(Status.FAILED, managed);
+        }
+        clearRuntimeState(managed.lookupKey());
+        return Result.of(Status.SUCCESS, managed);
+    }
+
+    private Result unloadPaperDimension(final String dimension, final List<ManagedWorld> contained) {
+        requireGlobalThread();
+        for (final ManagedWorld managed : contained) {
+            final World world = getBukkitWorld(managed);
+            if (world != null && !world.getPlayers().isEmpty()) {
+                return Result.of(Status.IN_USE, dimension);
+            }
+        }
+        int unloaded = 0;
+        for (final ManagedWorld managed : contained) {
+            if (getBukkitWorld(managed) == null) {
+                continue;
+            }
+            final Result result = unloadPaperWorld(managed, false);
+            if (result.status() != Status.SUCCESS) {
+                return new Result(Status.FAILED, dimension, null, unloaded);
+            }
+            unloaded++;
+        }
+        return new Result(Status.SUCCESS, dimension, null, unloaded);
+    }
+
+    private CompletableFuture<Boolean> evacuateAndUnload(final Collection<ManagedWorld> managedWorlds,
+                                                          final boolean forceEvacuation) {
+        return scheduler.supplyGlobal(() -> prepareEvacuation(managedWorlds, forceEvacuation))
+                .thenCompose(plan -> {
+                    if (plan == null) {
+                        return CompletableFuture.completedFuture(false);
+                    }
+                    final List<CompletableFuture<Boolean>> teleports = plan.teleports().stream()
+                            .map(teleport -> scheduler.supplyEntity(teleport.player(),
+                                            () -> teleport.player().teleportAsync(teleport.destination()))
+                                    .thenCompose(value -> value))
+                            .toList();
+                    return CompletableFuture.allOf(teleports.toArray(CompletableFuture[]::new))
+                            .thenCompose(ignored -> scheduler.supplyGlobal(() -> {
+                                if (teleports.stream().anyMatch(future -> !Boolean.TRUE.equals(future.join()))) {
+                                    return false;
+                                }
+                                for (final ManagedWorld managed : managedWorlds) {
+                                    final World world = getBukkitWorld(managed);
+                                    if (world != null && (!world.getPlayers().isEmpty() || !Bukkit.unloadWorld(world, true))) {
+                                        return false;
+                                    }
+                                    clearRuntimeState(managed.lookupKey());
+                                }
+                                return true;
+                            }));
+                });
+    }
+
+    private EvacuationPlan prepareEvacuation(final Collection<ManagedWorld> managedWorlds,
+                                              final boolean forceEvacuation) {
+        requireGlobalThread();
+        final World primary = Bukkit.getWorlds().stream()
+                .filter(world -> byBukkitWorld(world) == null)
+                .findFirst()
+                .orElse(null);
+        final List<PlayerTeleport> teleports = new ArrayList<>();
+        for (final ManagedWorld managed : managedWorlds) {
+            final World world = getBukkitWorld(managed);
+            if (world == null || world.getPlayers().isEmpty()) {
+                continue;
+            }
+            if ((!forceEvacuation && !settings.evacuateBeforeDelete()) || primary == null || primary.equals(world)) {
+                return null;
+            }
+            final Location fallback = primary.getSpawnLocation();
+            for (final Player player : List.copyOf(world.getPlayers())) {
+                teleports.add(new PlayerTeleport(player, fallback));
+            }
+        }
+        return new EvacuationPlan(List.copyOf(teleports));
+    }
+
+    private CompletableFuture<Result> registerImportedWorlds(final String dimension, final List<String> names,
+                                                             final WorldTypeMode type) {
+        final List<ManagedWorld> imported = new ArrayList<>();
+        synchronized (registryLock) {
+            for (final String name : names) {
+                if (!validName(name) || settings.isBlocked(dimension, name)) {
+                    continue;
+                }
+                final ManagedWorld managed = new ManagedWorld(dimension, name, type);
+                if (worlds.putIfAbsent(managed.lookupKey(), managed) == null) {
+                    worldsByPaperKey.put(paperKey(managed), managed);
+                    imported.add(managed);
+                }
+            }
+            if (!imported.isEmpty()) {
+                dimensions.putIfAbsent(lower(dimension), dimension);
+            }
+        }
+        if (imported.isEmpty()) {
+            return CompletableFuture.completedFuture(new Result(Status.EMPTY, dimension, null, 0));
+        }
+        final CompletableFuture<Void> definitions;
+        if (scheduler.isFolia()) {
+            definitions = scheduler.supplyAsync(() -> {
+                try {
+                    for (final ManagedWorld world : imported) {
+                        dimensionPack.enable(world);
+                        startupDisabled.remove(world.lookupKey());
+                    }
+                    return null;
+                } catch (final IOException exception) {
+                    throw new CompletionException(exception);
+                }
+            });
+        } else {
+            definitions = CompletableFuture.completedFuture(null);
+        }
+        return definitions.thenCompose(ignored -> saveSnapshot())
+                .thenApply(ignored -> new Result(
+                        scheduler.isFolia() ? Status.RESTART_REQUIRED : Status.SUCCESS,
+                        dimension, null, imported.size()))
+                .exceptionally(throwable -> {
+                    if (scheduler.isFolia()) {
+                        for (final ManagedWorld world : imported) {
+                            try {
+                                dimensionPack.delete(world.dimension(), world.name());
+                            } catch (final IOException cleanupFailure) {
+                                plugin.getLogger().log(Level.WARNING,
+                                        "Could not roll back the imported definition for " + world.id(), cleanupFailure);
+                            }
+                        }
+                    }
+                    imported.forEach(this::unregisterWorld);
+                    storage.logFailure(throwable);
+                    return Result.of(Status.FAILED, dimension);
+                });
+    }
+
+    private void unloadIdleWorlds() {
+        if (!plugin.isOperational()) {
+            return;
+        }
+        final long now = System.currentTimeMillis();
+        for (final String key : List.copyOf(runtimeLoaded)) {
+            final ManagedWorld managed = worlds.get(key);
+            if (managed == null || operations.contains(key) || startupDisabled.contains(key)
+                    || settings.isBlocked(managed.dimension(), managed.name())) {
+                continue;
+            }
+            if (hasPlayers(key)) {
+                lastEmptySince.remove(key);
+                continue;
+            }
+            final long emptySince = lastEmptySince.computeIfAbsent(key, ignored -> now);
+            if (now - emptySince < settings.idleMillis()) {
+                continue;
+            }
+            unloadWorld(managed, true).thenAccept(result -> {
+                if (result.status() == Status.SUCCESS) {
+                    plugin.getLogger().info("Automatically unloaded idle world: " + managed.id());
+                } else if (result.status() == Status.RESTART_REQUIRED) {
+                    plugin.getLogger().info("Idle world will unload after the next Folia restart: " + managed.id());
+                }
+            });
+        }
+    }
+
+    private void markUsage(final String key) {
+        if (hasPlayers(key)) {
+            lastEmptySince.remove(key);
+        } else {
+            lastEmptySince.putIfAbsent(key, System.currentTimeMillis());
+        }
+    }
+
+    private boolean hasPlayers(final String key) {
+        final Set<UUID> players = playersByWorld.get(key);
+        return players != null && !players.isEmpty();
     }
 
     private World createBukkitWorld(final ManagedWorld managed, final boolean newWorld) {
+        requireGlobalThread();
         try {
             final WorldCreator creator = WorldCreator.ofKey(paperKey(managed))
                     .environment(World.Environment.NORMAL)
@@ -564,111 +1158,60 @@ public final class WorldManager {
         }
     }
 
-    private void applyCreationDefaults(final World world, final WorldTypeMode type) {
-        world.setGameRule(GameRules.RANDOM_TICK_SPEED, settings.randomTickSpeed());
-        world.setGameRule(GameRules.FIRE_SPREAD_RADIUS_AROUND_PLAYER,
-                settings.fireSpread() ? ENABLED_FIRE_SPREAD_RADIUS : 0);
-        world.setGameRule(GameRules.SPAWN_MOBS, settings.mobSpawning());
-        world.setGameRule(GameRules.ADVANCE_TIME, settings.daylightCycle());
-        world.setGameRule(GameRules.ADVANCE_WEATHER, settings.weatherCycle());
-        world.setStorm(false);
-        world.setThundering(false);
-
-        if (type != WorldTypeMode.AIR || !settings.airPlatformEnabled()) {
-            return;
-        }
-        Material material = Material.matchMaterial(settings.airPlatformMaterial());
-        if (material == null || !material.isBlock() || material.isAir()) {
-            material = Material.GLASS;
-        }
-        final int y = Math.clamp(settings.airPlatformY(), world.getMinHeight() + 1, world.getMaxHeight() - 2);
-        final int radius = settings.airPlatformRadius();
-        for (int x = -radius; x <= radius; x++) {
-            for (int z = -radius; z <= radius; z++) {
-                world.getBlockAt(x, y, z).setType(material, false);
-            }
-        }
-        world.setSpawnLocation(0, y + 1, 0);
+    private void registerWorld(final ManagedWorld managed) {
+        worlds.put(managed.lookupKey(), managed);
+        worldsByPaperKey.put(paperKey(managed), managed);
+        diskWorlds.computeIfAbsent(lower(managed.dimension()), ignored -> new ConcurrentHashMap<>())
+                .put(lower(managed.name()), managed.name());
     }
 
-    private boolean evacuateAndUnload(final Collection<ManagedWorld> managedWorlds, final boolean forceEvacuation) {
-        final World primary = Bukkit.getWorlds().stream()
-                .filter(world -> byBukkitWorld(world) == null)
-                .findFirst()
-                .orElse(null);
-        for (final ManagedWorld managed : managedWorlds) {
-            final World world = getBukkitWorld(managed);
-            if (world == null) {
-                continue;
-            }
-            if (!world.getPlayers().isEmpty()) {
-                if ((!forceEvacuation && !settings.evacuateBeforeDelete()) || primary == null || primary.equals(world)) {
-                    return false;
+    private void unregisterWorld(final ManagedWorld managed) {
+        worlds.remove(managed.lookupKey(), managed);
+        worldsByPaperKey.remove(paperKey(managed), managed);
+        final Map<String, String> diskNames = diskWorlds.get(lower(managed.dimension()));
+        if (diskNames != null) {
+            diskNames.remove(lower(managed.name()));
+        }
+        clearRuntimeState(managed.lookupKey());
+    }
+
+    private void clearRuntimeState(final String key) {
+        runtimeLoaded.remove(key);
+        lastEmptySince.remove(key);
+        playersByWorld.remove(key);
+        automaticallyDisabled.remove(key);
+        automaticReenableRequested.remove(key);
+    }
+
+    private void restoreStartupState(final Collection<ManagedWorld> managedWorlds,
+                                     final Set<String> previouslyDisabled) {
+        for (final ManagedWorld world : managedWorlds) {
+            try {
+                if (previouslyDisabled.contains(world.lookupKey())) {
+                    startupDisabled.add(world.lookupKey());
+                    dimensionPack.disable(world);
+                } else {
+                    startupDisabled.remove(world.lookupKey());
+                    dimensionPack.enable(world);
                 }
-                final Location fallback = primary.getSpawnLocation();
-                for (final Player player : List.copyOf(world.getPlayers())) {
-                    player.teleport(fallback);
-                }
-            }
-            if (!Bukkit.unloadWorld(world, true)) {
-                return false;
-            }
-            loadedByPlugin.remove(managed.lookupKey());
-            lastEmptySince.remove(managed.lookupKey());
-        }
-        return true;
-    }
-
-    private void restartIdleTask() {
-        if (idleTask != null) {
-            idleTask.cancel();
-            idleTask = null;
-        }
-        if (ready && settings.autoUnloadEnabled()) {
-            idleTask = Bukkit.getScheduler().runTaskTimer(plugin, this::unloadIdleWorlds,
-                    settings.checkIntervalTicks(), settings.checkIntervalTicks());
-        }
-    }
-
-    private void unloadIdleWorlds() {
-        requirePrimaryThread();
-        final long now = System.currentTimeMillis();
-        for (final String key : List.copyOf(loadedByPlugin)) {
-            final ManagedWorld managed = worlds.get(key);
-            if (managed == null || deleting.contains(key)
-                    || settings.isBlocked(managed.dimension(), managed.name())) {
-                continue;
-            }
-            final World world = getBukkitWorld(managed);
-            if (world == null) {
-                loadedByPlugin.remove(key);
-                lastEmptySince.remove(key);
-                continue;
-            }
-            if (!world.getPlayers().isEmpty()) {
-                lastEmptySince.remove(key);
-                continue;
-            }
-            final long emptySince = lastEmptySince.computeIfAbsent(key, ignored -> now);
-            if (now - emptySince >= settings.idleMillis()) {
-                final Result result = unloadWorld(managed, true);
-                if (result.status() == Status.SUCCESS) {
-                    plugin.getLogger().info("Automatically unloaded idle world: " + managed.id());
-                }
+            } catch (final IOException rollbackFailure) {
+                plugin.getLogger().log(Level.WARNING,
+                        "Could not roll back the startup state for " + world.id(), rollbackFailure);
             }
         }
     }
 
-    private void markUsage(final World world) {
-        final ManagedWorld managed = byBukkitWorld(world);
-        if (managed == null || !loadedByPlugin.contains(managed.lookupKey())) {
-            return;
-        }
-        if (world.getPlayers().isEmpty()) {
-            lastEmptySince.putIfAbsent(managed.lookupKey(), System.currentTimeMillis());
-        } else {
-            lastEmptySince.remove(managed.lookupKey());
-        }
+    private void refreshDiskCache(final WorldStorage.DiskSnapshot disk) {
+        diskDimensions.clear();
+        diskDimensions.putAll(disk.dimensions());
+        diskWorlds.clear();
+        disk.worlds().forEach((dimension, names) -> diskWorlds.put(dimension, new ConcurrentHashMap<>(names)));
+    }
+
+    private List<ManagedWorld> worldsIn(final String dimension) {
+        return worlds.values().stream()
+                .filter(world -> world.dimension().equalsIgnoreCase(dimension))
+                .toList();
     }
 
     private ManagedWorld byBukkitWorld(final World world) {
@@ -705,47 +1248,32 @@ public final class WorldManager {
         return names == null ? null : names.get(lookup);
     }
 
-    private void saveSnapshot() {
-        storage.save(snapshot()).exceptionally(throwable -> {
-            storage.logFailure(throwable);
-            return null;
-        });
-    }
-
-    private CompletableFuture<Result> onMain(final Supplier<Result> action) {
-        if (Bukkit.isPrimaryThread()) {
-            return CompletableFuture.completedFuture(action.get());
-        }
-        final CompletableFuture<Result> future = new CompletableFuture<>();
-        if (!plugin.isEnabled()) {
-            future.complete(Result.of(Status.FAILED, "plugin-disabled"));
-            return future;
-        }
-        Bukkit.getScheduler().runTask(plugin, () -> {
-            try {
-                future.complete(action.get());
-            } catch (final RuntimeException exception) {
-                future.completeExceptionally(exception);
-            }
-        });
-        return future;
+    private CompletableFuture<Void> saveSnapshot() {
+        return storage.save(snapshot());
     }
 
     private WorldStorage.Snapshot snapshot() {
-        return new WorldStorage.Snapshot(Set.copyOf(dimensions.values()), List.copyOf(worlds.values()));
+        return new WorldStorage.Snapshot(Set.copyOf(dimensions.values()), List.copyOf(worlds.values()),
+                Set.copyOf(startupDisabled), Set.copyOf(pendingInitializations),
+                Set.copyOf(pendingWorldDeletions), Set.copyOf(pendingDimensionDeletions));
     }
 
-    private void removeDeleting(final Collection<String> keys) {
-        keys.forEach(deleting::remove);
-    }
-
-    private void requirePrimaryThread() {
-        if (!Bukkit.isPrimaryThread()) {
-            throw new IllegalStateException("Bukkit world operation attempted outside the main thread");
+    private void requireGlobalThread() {
+        if (!scheduler.isGlobalThread()) {
+            throw new IllegalStateException("Global Bukkit operation attempted outside the platform global thread");
         }
     }
 
     private static String lower(final String value) {
         return value.toLowerCase(Locale.ROOT);
+    }
+
+    private record InitializationData(WorldStorage.Snapshot snapshot, WorldStorage.DiskSnapshot disk) {
+    }
+
+    private record PlayerTeleport(Player player, Location destination) {
+    }
+
+    private record EvacuationPlan(List<PlayerTeleport> teleports) {
     }
 }

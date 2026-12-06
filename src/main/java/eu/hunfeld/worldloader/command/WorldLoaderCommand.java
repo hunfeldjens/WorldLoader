@@ -3,28 +3,29 @@ package eu.hunfeld.worldloader.command;
 import eu.hunfeld.worldloader.WorldLoader;
 import eu.hunfeld.worldloader.model.ManagedWorld;
 import eu.hunfeld.worldloader.model.WorldTypeMode;
+import eu.hunfeld.worldloader.platform.PlatformScheduler;
 import eu.hunfeld.worldloader.world.WorldManager;
+import io.papermc.paper.command.brigadier.BasicCommand;
+import io.papermc.paper.command.brigadier.CommandSourceStack;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickEvent;
 import net.kyori.adventure.text.event.HoverEvent;
 import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
-import org.bukkit.Bukkit;
-import org.bukkit.command.Command;
-import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
-import org.bukkit.command.TabCompleter;
 import org.bukkit.entity.Player;
 import org.jetbrains.annotations.NotNull;
 
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 
-public final class WorldLoaderCommand implements CommandExecutor, TabCompleter {
+public final class WorldLoaderCommand implements BasicCommand {
 
     private enum DeleteKind {
         WORLD,
@@ -41,31 +42,34 @@ public final class WorldLoaderCommand implements CommandExecutor, TabCompleter {
 
     private final WorldLoader plugin;
     private final WorldManager manager;
-    private final Map<String, PendingDelete> confirmations = new HashMap<>();
+    private final PlatformScheduler scheduler;
+    private final Map<String, PendingDelete> confirmations = new ConcurrentHashMap<>();
 
-    public WorldLoaderCommand(@NotNull final WorldLoader plugin, @NotNull final WorldManager manager) {
+    public WorldLoaderCommand(@NotNull final WorldLoader plugin, @NotNull final WorldManager manager,
+                              @NotNull final PlatformScheduler scheduler) {
         this.plugin = plugin;
         this.manager = manager;
+        this.scheduler = scheduler;
     }
 
     @Override
-    public boolean onCommand(@NotNull final CommandSender sender, @NotNull final Command command,
-                             @NotNull final String label, final String @NotNull [] args) {
+    public void execute(@NotNull final CommandSourceStack source, final String @NotNull [] args) {
+        final CommandSender sender = source.getSender();
         if (args.length > 0 && (args[0].equalsIgnoreCase("enable") || args[0].equalsIgnoreCase("disable"))) {
             handleOperationalState(sender, args);
-            return true;
+            return;
         }
         if (!plugin.isOperational()) {
             plugin.messages().send(sender, "plugin-inactive");
-            return true;
+            return;
         }
         if (args.length == 0 || args[0].equalsIgnoreCase("help")) {
             plugin.messages().sendHelp(sender);
-            return true;
+            return;
         }
         if (manager.isInitializing()) {
             plugin.messages().send(sender, "initializing");
-            return true;
+            return;
         }
 
         switch (args[0].toLowerCase(Locale.ROOT)) {
@@ -80,7 +84,6 @@ public final class WorldLoaderCommand implements CommandExecutor, TabCompleter {
             case "reload" -> handleReload(sender);
             default -> plugin.messages().sendHelp(sender);
         }
-        return true;
     }
 
     private void handleOperationalState(final CommandSender sender, final String[] args) {
@@ -96,30 +99,38 @@ public final class WorldLoaderCommand implements CommandExecutor, TabCompleter {
             plugin.messages().send(sender, enable ? "plugin-already-enabled" : "plugin-already-disabled");
             return;
         }
-        int unloadedWorlds = 0;
-        if (!enable) {
-            if (manager.isInitializing()) {
-                plugin.messages().send(sender, "initializing");
-                return;
-            }
-            final WorldManager.Result unloadResult = manager.unloadAllLoadedWorlds();
-            if (unloadResult.status() != WorldManager.Status.SUCCESS) {
-                plugin.messages().send(sender, "plugin-disable-failed");
-                return;
-            }
-            unloadedWorlds = unloadResult.count();
-            confirmations.clear();
+        if (manager.isInitializing()) {
+            plugin.messages().send(sender, "initializing");
+            return;
         }
-        final int unloadedCount = unloadedWorlds;
-        plugin.changeOperationalState(enable).thenAccept(saved -> {
-            if (!saved) {
-                plugin.messages().send(sender, "plugin-state-save-failed");
-            } else if (enable) {
-                plugin.messages().send(sender, "plugin-enabled");
-            } else {
-                plugin.messages().send(sender, "plugin-disabled",
-                        plugin.messages().text("count", unloadedCount));
+        final CompletableFuture<WorldManager.Result> preparation = enable
+                ? CompletableFuture.completedFuture(new WorldManager.Result(WorldManager.Status.SUCCESS, "worldloader", null, 0))
+                : manager.unloadAllLoadedWorlds();
+        preparation.thenCompose(unloadResult -> {
+            if (unloadResult.status() != WorldManager.Status.SUCCESS
+                    && unloadResult.status() != WorldManager.Status.RESTART_REQUIRED) {
+                respond(sender, () -> plugin.messages().send(sender, "plugin-disable-failed"));
+                return CompletableFuture.completedFuture(null);
             }
+            if (!enable) {
+                confirmations.clear();
+            }
+            return plugin.changeOperationalState(enable).thenAccept(saved -> respond(sender, () -> {
+                if (!saved) {
+                    plugin.messages().send(sender, "plugin-state-save-failed");
+                } else if (enable) {
+                    plugin.messages().send(sender, "plugin-enabled");
+                } else {
+                    plugin.messages().send(sender,
+                            unloadResult.status() == WorldManager.Status.RESTART_REQUIRED
+                                    ? "plugin-disabled-restart" : "plugin-disabled",
+                            plugin.messages().text("count", unloadResult.count()));
+                }
+            }));
+        }).exceptionally(throwable -> {
+            plugin.getLogger().log(java.util.logging.Level.SEVERE, "WorldLoader state change failed", throwable);
+            respond(sender, () -> plugin.messages().send(sender, "plugin-disable-failed"));
+            return null;
         });
     }
 
@@ -132,7 +143,7 @@ public final class WorldLoaderCommand implements CommandExecutor, TabCompleter {
             if (rejectInvalidName(sender, dimension) || rejectBlocked(sender, dimension, null)) {
                 return;
             }
-            manager.createDimension(dimension).thenAccept(result -> onMain(() -> {
+            manager.createDimension(dimension).thenAccept(result -> respond(sender, () -> {
                 if (result.status() == WorldManager.Status.SUCCESS) {
                     plugin.messages().send(sender, "dimension-created", plugin.messages().text("dimension", dimension));
                 } else if (result.status() == WorldManager.Status.ALREADY_EXISTS) {
@@ -163,21 +174,24 @@ public final class WorldLoaderCommand implements CommandExecutor, TabCompleter {
             plugin.messages().send(sender, "invalid-type");
             return;
         }
-        final WorldManager.Result result = manager.createWorld(id[0], id[1], type.get());
-        switch (result.status()) {
-            case SUCCESS -> {
-                final ManagedWorld created = result.requireWorld();
-                plugin.messages().send(sender, "world-created",
-                        plugin.messages().text("world", created.id()),
-                        plugin.messages().text("type", created.type().configName()));
+        manager.createWorld(id[0], id[1], type.get()).thenAccept(result -> respond(sender, () -> {
+            switch (result.status()) {
+                case SUCCESS, RESTART_REQUIRED -> {
+                    final ManagedWorld created = result.requireWorld();
+                    plugin.messages().send(sender,
+                            result.status() == WorldManager.Status.RESTART_REQUIRED
+                                    ? "world-created-restart" : "world-created",
+                            plugin.messages().text("world", created.id()),
+                            plugin.messages().text("type", created.type().configName()));
+                }
+                case ALREADY_EXISTS -> plugin.messages().send(sender, "world-exists",
+                        plugin.messages().text("world", result.actualName()));
+                case MISSING -> plugin.messages().send(sender, "dimension-missing",
+                        plugin.messages().text("dimension", id[0]));
+                default -> plugin.messages().send(sender, "world-load-failed",
+                        plugin.messages().text("world", args[1]));
             }
-            case ALREADY_EXISTS -> plugin.messages().send(sender, "world-exists",
-                    plugin.messages().text("world", result.actualName()));
-            case MISSING -> plugin.messages().send(sender, "dimension-missing",
-                    plugin.messages().text("dimension", id[0]));
-            default -> plugin.messages().send(sender, "world-load-failed",
-                    plugin.messages().text("world", args[1]));
-        }
+        }));
     }
 
     private void handleLoad(final CommandSender sender, final String[] args) {
@@ -201,13 +215,15 @@ public final class WorldLoaderCommand implements CommandExecutor, TabCompleter {
                 return;
             }
         }
-        final WorldManager.Result result = manager.loadWorld(world);
-        final String message = switch (result.status()) {
-            case SUCCESS -> "world-loaded";
-            case ALREADY_LOADED -> "world-already-loaded";
-            default -> "world-load-failed";
-        };
-        plugin.messages().send(sender, message, plugin.messages().text("world", world.id()));
+        manager.loadWorld(world).thenAccept(result -> respond(sender, () -> {
+            final String message = switch (result.status()) {
+                case SUCCESS -> "world-loaded";
+                case RESTART_REQUIRED -> "world-load-restart";
+                case ALREADY_LOADED -> "world-already-loaded";
+                default -> "world-load-failed";
+            };
+            plugin.messages().send(sender, message, plugin.messages().text("world", world.id()));
+        }));
     }
 
     private void handleUnload(final CommandSender sender, final String[] args) {
@@ -223,16 +239,22 @@ public final class WorldLoaderCommand implements CommandExecutor, TabCompleter {
             if (rejectBlockedTree(sender, dimension.get())) {
                 return;
             }
-            final WorldManager.Result result = manager.unloadDimension(dimension.get());
-            if (result.status() == WorldManager.Status.SUCCESS) {
-                plugin.messages().send(sender, "dimension-unloaded",
-                        plugin.messages().text("dimension", result.actualName()),
-                        plugin.messages().text("count", result.count()));
-            } else if (result.status() == WorldManager.Status.IN_USE) {
-                plugin.messages().send(sender, "dimension-in-use", plugin.messages().text("dimension", result.actualName()));
-            } else {
-                plugin.messages().send(sender, "world-unload-failed", plugin.messages().text("world", result.actualName()));
-            }
+            manager.unloadDimension(dimension.get()).thenAccept(result -> respond(sender, () -> {
+                if (result.status() == WorldManager.Status.SUCCESS
+                        || result.status() == WorldManager.Status.RESTART_REQUIRED) {
+                    plugin.messages().send(sender,
+                            result.status() == WorldManager.Status.RESTART_REQUIRED
+                                    ? "dimension-unload-restart" : "dimension-unloaded",
+                            plugin.messages().text("dimension", result.actualName()),
+                            plugin.messages().text("count", result.count()));
+                } else if (result.status() == WorldManager.Status.IN_USE) {
+                    plugin.messages().send(sender, "dimension-in-use",
+                            plugin.messages().text("dimension", result.actualName()));
+                } else {
+                    plugin.messages().send(sender, "world-unload-failed",
+                            plugin.messages().text("world", result.actualName()));
+                }
+            }));
             return;
         }
         if (rejectMissingPermission(sender, "worldloader.unload.world") || rejectInvalidWorldArgumentCount(sender, args, 2)) {
@@ -242,13 +264,15 @@ public final class WorldLoaderCommand implements CommandExecutor, TabCompleter {
         if (world == null || rejectBlocked(sender, world.dimension(), world.name())) {
             return;
         }
-        final WorldManager.Result result = manager.unloadWorld(world, false);
-        final String message = switch (result.status()) {
-            case SUCCESS -> "world-unloaded";
-            case IN_USE -> "world-in-use";
-            default -> "world-unload-failed";
-        };
-        plugin.messages().send(sender, message, plugin.messages().text("world", world.id()));
+        manager.unloadWorld(world, false).thenAccept(result -> respond(sender, () -> {
+            final String message = switch (result.status()) {
+                case SUCCESS -> "world-unloaded";
+                case RESTART_REQUIRED -> "world-unload-restart";
+                case IN_USE -> "world-in-use";
+                default -> "world-unload-failed";
+            };
+            plugin.messages().send(sender, message, plugin.messages().text("world", world.id()));
+        }));
     }
 
     private void handleTeleport(final CommandSender sender, final String[] args) {
@@ -266,22 +290,36 @@ public final class WorldLoaderCommand implements CommandExecutor, TabCompleter {
         if (world == null || rejectBlocked(sender, world.dimension(), world.name())) {
             return;
         }
-        final WorldManager.Result result = manager.loadWorld(world);
-        if (result.status() != WorldManager.Status.SUCCESS && result.status() != WorldManager.Status.ALREADY_LOADED) {
-            plugin.messages().send(sender, "world-load-failed", plugin.messages().text("world", world.id()));
-            return;
-        }
-        manager.teleportLocation(world)
-                .thenCompose(destination -> destination
-                        .map(player::teleportAsync)
-                        .orElseGet(() -> java.util.concurrent.CompletableFuture.completedFuture(false)))
-                .thenAccept(success -> onMain(() -> {
-                    if (success) {
-                        plugin.messages().send(player, "teleported", plugin.messages().text("world", world.id()));
-                    } else {
-                        plugin.messages().send(player, "world-load-failed", plugin.messages().text("world", world.id()));
-                    }
-                }));
+        manager.loadWorld(world).thenCompose(result -> {
+            if (result.status() == WorldManager.Status.RESTART_REQUIRED) {
+                respond(player, () -> plugin.messages().send(player, "world-load-restart",
+                        plugin.messages().text("world", world.id())));
+                return CompletableFuture.completedFuture(false);
+            }
+            if (result.status() != WorldManager.Status.SUCCESS && result.status() != WorldManager.Status.ALREADY_LOADED) {
+                respond(player, () -> plugin.messages().send(player, "world-load-failed",
+                        plugin.messages().text("world", world.id())));
+                return CompletableFuture.completedFuture(false);
+            }
+            return manager.teleport(player, world).thenApply(success -> {
+                if (!success) {
+                    respond(player, () -> plugin.messages().send(player, "world-load-failed",
+                            plugin.messages().text("world", world.id())));
+                }
+                return success;
+            });
+        }).thenAccept(success -> {
+            if (success) {
+                respond(player, () -> plugin.messages().send(player, "teleported",
+                        plugin.messages().text("world", world.id())));
+            }
+        }).exceptionally(throwable -> {
+            plugin.getLogger().log(java.util.logging.Level.WARNING,
+                    "Teleportation failed for " + player.getUniqueId() + " to " + world.id(), throwable);
+            respond(player, () -> plugin.messages().send(player, "world-load-failed",
+                    plugin.messages().text("world", world.id())));
+            return null;
+        });
     }
 
     private void handleImport(final CommandSender sender, final String[] args) {
@@ -307,9 +345,11 @@ public final class WorldLoaderCommand implements CommandExecutor, TabCompleter {
         } else {
             type = plugin.settings().importType();
         }
-        manager.importDimension(dimension, type).thenAccept(result -> onMain(() -> {
+        manager.importDimension(dimension, type).thenAccept(result -> respond(sender, () -> {
             switch (result.status()) {
-                case SUCCESS -> plugin.messages().send(sender, "import-complete",
+                case SUCCESS, RESTART_REQUIRED -> plugin.messages().send(sender,
+                        result.status() == WorldManager.Status.RESTART_REQUIRED
+                                ? "import-complete-restart" : "import-complete",
                         plugin.messages().text("dimension", result.actualName()),
                         plugin.messages().text("count", result.count()));
                 case MISSING -> plugin.messages().send(sender, "import-missing",
@@ -391,19 +431,24 @@ public final class WorldLoaderCommand implements CommandExecutor, TabCompleter {
                 plugin.messages().send(sender, "confirmation-expired");
                 return;
             }
-            manager.deleteWorld(world).thenAccept(result -> onMain(() -> sendDeleteResult(sender, result, true)));
+            manager.deleteWorld(world).thenAccept(result -> respond(sender, () -> sendDeleteResult(sender, result, true)));
         } else {
             final Optional<String> dimension = manager.actualDimension(pending.target());
             if (dimension.isEmpty() || manager.blockedTargetInDimension(dimension.get()).isPresent()) {
                 plugin.messages().send(sender, "confirmation-expired");
                 return;
             }
-            manager.deleteDimension(dimension.get()).thenAccept(result -> onMain(() -> sendDeleteResult(sender, result, false)));
+            manager.deleteDimension(dimension.get()).thenAccept(result -> respond(sender, () -> sendDeleteResult(sender, result, false)));
         }
     }
 
     private void sendDeleteResult(final CommandSender sender, final WorldManager.Result result, final boolean world) {
-        if (result.status() == WorldManager.Status.SUCCESS) {
+        if (result.status() == WorldManager.Status.SUCCESS || result.status() == WorldManager.Status.RESTART_REQUIRED) {
+            if (result.status() == WorldManager.Status.RESTART_REQUIRED) {
+                plugin.messages().send(sender, world ? "world-delete-restart" : "dimension-delete-restart",
+                        plugin.messages().text(world ? "world" : "dimension", result.actualName()));
+                return;
+            }
             if (world) {
                 plugin.messages().send(sender, "world-deleted",
                         plugin.messages().text("world", result.actualName()));
@@ -483,8 +528,13 @@ public final class WorldLoaderCommand implements CommandExecutor, TabCompleter {
         if (rejectMissingPermission(sender, "worldloader.reload")) {
             return;
         }
-        final boolean storageUnchanged = plugin.reloadPluginSettings();
-        plugin.messages().send(sender, storageUnchanged ? "reload-complete" : "reload-restart-required");
+        plugin.reloadPluginSettings().thenAccept(storageUnchanged -> respond(sender, () ->
+                plugin.messages().send(sender, storageUnchanged ? "reload-complete" : "reload-restart-required")))
+                .exceptionally(throwable -> {
+                    plugin.getLogger().log(java.util.logging.Level.SEVERE, "Configuration reload failed", throwable);
+                    respond(sender, () -> plugin.messages().send(sender, "storage-error"));
+                    return null;
+                });
     }
 
     private ManagedWorld registeredWorld(final CommandSender sender, final String id) {
@@ -551,9 +601,9 @@ public final class WorldLoaderCommand implements CommandExecutor, TabCompleter {
         return true;
     }
 
-    private void onMain(final Runnable action) {
+    private void respond(final CommandSender sender, final Runnable action) {
         if (plugin.isEnabled()) {
-            Bukkit.getScheduler().runTask(plugin, action);
+            scheduler.executeSender(sender, action);
         }
     }
 
@@ -562,8 +612,19 @@ public final class WorldLoaderCommand implements CommandExecutor, TabCompleter {
     }
 
     @Override
-    public @NotNull List<String> onTabComplete(@NotNull final CommandSender sender, @NotNull final Command command,
-                                                @NotNull final String alias, final String @NotNull [] args) {
+    public @NotNull Collection<String> suggest(@NotNull final CommandSourceStack source,
+                                                final String @NotNull [] args) {
+        final CommandSender sender = source.getSender();
+        if (args.length == 0) {
+            final List<String> roots = new ArrayList<>();
+            if (plugin.isOperational()) {
+                roots.addAll(ROOT_ARGUMENTS);
+            }
+            if (sender.hasPermission("worldloader.*")) {
+                roots.add(plugin.isOperational() ? "disable" : "enable");
+            }
+            return roots;
+        }
         if (args.length == 1) {
             final List<String> roots = new ArrayList<>();
             if (plugin.isOperational()) {

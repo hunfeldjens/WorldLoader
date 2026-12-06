@@ -4,10 +4,10 @@ import eu.hunfeld.worldloader.command.WorldLoaderCommand;
 import eu.hunfeld.worldloader.config.PluginSettings;
 import eu.hunfeld.worldloader.listener.WorldUsageListener;
 import eu.hunfeld.worldloader.message.Messages;
+import eu.hunfeld.worldloader.platform.PlatformScheduler;
 import eu.hunfeld.worldloader.storage.WorldStorage;
 import eu.hunfeld.worldloader.world.WorldManager;
-import org.bukkit.Bukkit;
-import org.bukkit.command.PluginCommand;
+import io.papermc.paper.plugin.lifecycle.event.types.LifecycleEvents;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.event.HandlerList;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -39,15 +39,20 @@ public final class WorldLoader extends JavaPlugin {
     });
     private CompletableFuture<Void> pendingConfigurationWrite = CompletableFuture.completedFuture(null);
 
-    private PluginSettings settings;
-    private Messages messages;
+    private volatile PluginSettings settings;
+    private volatile Messages messages;
     private WorldManager worldManager;
+    private PlatformScheduler scheduler;
     private volatile boolean operational;
 
     @Override
     public void onEnable() {
+        scheduler = new PlatformScheduler(this);
         saveDefaultConfig();
-        saveResource("language.yml", false);
+        final File languageFile = new File(getDataFolder(), "language.yml");
+        if (!languageFile.isFile()) {
+            saveResource("language.yml", false);
+        }
         settings = PluginSettings.load(getConfig(), getLogger());
         messages = new Messages(getConfig(), loadLanguage());
         operational = getConfig().getBoolean("plugin-state.enabled", true);
@@ -67,37 +72,33 @@ public final class WorldLoader extends JavaPlugin {
             return;
         }
         final WorldStorage storage = new WorldStorage(storageFile, getLogger());
-        worldManager = new WorldManager(this, storage, settings, root);
+        worldManager = new WorldManager(this, storage, scheduler, settings, root);
 
-        final PluginCommand command = getCommand("worldloader");
-        if (command == null) {
-            getLogger().severe("The worldloader command is missing from plugin.yml.");
-            getServer().getPluginManager().disablePlugin(this);
-            return;
-        }
-        final WorldLoaderCommand executor = new WorldLoaderCommand(this, worldManager);
-        command.setExecutor(executor);
-        command.setTabCompleter(executor);
+        final WorldLoaderCommand command = new WorldLoaderCommand(this, worldManager, scheduler);
+        getLifecycleManager().registerEventHandler(LifecycleEvents.COMMANDS, event ->
+                event.registrar().register("worldloader", "Manages dimensions and worlds.",
+                        java.util.List.of("wloader", "wl"), command));
         getServer().getPluginManager().registerEvents(new WorldUsageListener(worldManager), this);
 
         worldManager.initialize().whenComplete((ignored, throwable) -> {
             if (throwable != null) {
                 getLogger().log(Level.SEVERE, "WorldLoader could not be initialized", throwable);
                 if (isEnabled()) {
-                    Bukkit.getScheduler().runTask(this, () -> getServer().getPluginManager().disablePlugin(this));
+                    scheduler.executeGlobal(() -> getServer().getPluginManager().disablePlugin(this));
                 }
                 return;
             }
             if (!isEnabled()) {
                 return;
             }
-            Bukkit.getScheduler().runTask(this, () -> {
+            scheduler.executeGlobal(() -> {
                 if (isEnabled()) {
                     if (operational) {
                         worldManager.startIdleTask();
                     }
                     getLogger().info("WorldLoader " + getPluginMeta().getVersion()
                             + " is ready and " + (operational ? "enabled" : "disabled")
+                            + " on " + (scheduler.isFolia() ? "Folia" : "Paper")
                             + ". World directory: " + worldManager.root());
                 }
             });
@@ -107,7 +108,9 @@ public final class WorldLoader extends JavaPlugin {
     @Override
     public void onDisable() {
         HandlerList.unregisterAll(this);
-        Bukkit.getScheduler().cancelTasks(this);
+        if (scheduler != null) {
+            scheduler.cancelAll();
+        }
         if (worldManager != null) {
             worldManager.stop();
         }
@@ -138,47 +141,41 @@ public final class WorldLoader extends JavaPlugin {
 
     @NotNull
     public CompletableFuture<Boolean> changeOperationalState(final boolean enabled) {
-        if (!Bukkit.isPrimaryThread()) {
-            throw new IllegalStateException("WorldLoader state change attempted outside the main thread");
-        }
-        final boolean previous = operational;
-        applyOperationalState(enabled);
-        getConfig().set("plugin-state.enabled", enabled);
-        final String serializedConfiguration = getConfig().saveToString();
-        final CompletableFuture<Boolean> result = new CompletableFuture<>();
-        queueConfigurationWrite(serializedConfiguration).whenComplete((ignored, throwable) -> {
-            if (!isEnabled()) {
-                result.complete(throwable == null);
-                return;
-            }
-            Bukkit.getScheduler().runTask(this, () -> {
-                if (throwable != null) {
-                    getLogger().log(Level.SEVERE, "The WorldLoader state could not be saved to config.yml", throwable);
-                    getConfig().set("plugin-state.enabled", previous);
-                    applyOperationalState(previous);
-                    result.complete(false);
-                    return;
-                }
-                result.complete(true);
-            });
-        });
-        return result;
+        return scheduler.supplyGlobal(() -> {
+            final boolean previous = operational;
+            applyOperationalState(enabled);
+            getConfig().set("plugin-state.enabled", enabled);
+            return new StateWrite(previous, getConfig().saveToString());
+        }).thenCompose(write -> queueConfigurationWrite(write.content())
+                .handle((ignored, throwable) -> new StateWriteResult(write.previous(), throwable)))
+                .thenCompose(result -> scheduler.supplyGlobal(() -> {
+                    if (result.failure() == null) {
+                        return true;
+                    }
+                    getLogger().log(Level.SEVERE, "The WorldLoader state could not be saved to config.yml", result.failure());
+                    getConfig().set("plugin-state.enabled", result.previous());
+                    applyOperationalState(result.previous());
+                    return false;
+                }));
     }
 
-    public boolean reloadPluginSettings() {
-        final String previousRoot = settings.worldRoot();
-        final String previousStorageFile = settings.storageFile();
-        reloadConfig();
-        settings = PluginSettings.load(getConfig(), getLogger());
-        messages = new Messages(getConfig(), loadLanguage());
-        worldManager.updateSettings(settings);
-        getConfig().set("plugin-state.enabled", operational);
-        if (operational) {
-            worldManager.startIdleTask();
-        } else {
-            worldManager.stopIdleTask();
-        }
-        return previousRoot.equals(settings.worldRoot()) && previousStorageFile.equals(settings.storageFile());
+    @NotNull
+    public CompletableFuture<Boolean> reloadPluginSettings() {
+        return scheduler.supplyGlobal(() -> {
+            final String previousRoot = settings.worldRoot();
+            final String previousStorageFile = settings.storageFile();
+            reloadConfig();
+            settings = PluginSettings.load(getConfig(), getLogger());
+            messages = new Messages(getConfig(), loadLanguage());
+            worldManager.updateSettings(settings);
+            getConfig().set("plugin-state.enabled", operational);
+            if (operational) {
+                worldManager.startIdleTask();
+            } else {
+                worldManager.stopIdleTask();
+            }
+            return previousRoot.equals(settings.worldRoot()) && previousStorageFile.equals(settings.storageFile());
+        });
     }
 
     private void applyOperationalState(final boolean enabled) {
@@ -207,6 +204,9 @@ public final class WorldLoader extends JavaPlugin {
         final Path temporary = file.resolveSibling("config.yml.tmp");
         try {
             Files.createDirectories(file.getParent());
+            if (Files.isSymbolicLink(file) || Files.isSymbolicLink(temporary)) {
+                throw new IOException("Symbolic configuration files are not supported: " + file);
+            }
             Files.writeString(temporary, content, StandardCharsets.UTF_8,
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
             try {
@@ -233,5 +233,11 @@ public final class WorldLoader extends JavaPlugin {
             getLogger().log(Level.WARNING, "Bundled language defaults could not be loaded", exception);
         }
         return language;
+    }
+
+    private record StateWrite(boolean previous, String content) {
+    }
+
+    private record StateWriteResult(boolean previous, Throwable failure) {
     }
 }

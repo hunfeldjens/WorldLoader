@@ -1,18 +1,14 @@
 name: WorldLoader
-description: Manages dimension worlds with lazy loading and automatic unloading.
+description: Manages dimension worlds on Paper and Folia.
 prefix: WorldLoader
 version: '${project.version}'
 main: eu.hunfeld.worldloader.WorldLoader
+bootstrapper: eu.hunfeld.worldloader.bootstrap.WorldLoaderBootstrap
 api-version: '26.2'
 load: STARTUP
+folia-supported: true
 authors: [ Lehrling ]
 website: https://www.hunfeld.eu
-
-commands:
-  worldloader:
-    description: Manages dimensions and worlds.
-    usage: /worldloader help
-    aliases: [ wloader, wl ]
 
 permissions:
   worldloader.*:
