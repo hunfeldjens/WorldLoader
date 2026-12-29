@@ -19,6 +19,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
+// Paper loads this bootstrapper through the entry in paper-plugin.yml.
+@SuppressWarnings({"unused", "UnstableApiUsage"})
 public final class WorldLoaderBootstrap implements PluginBootstrap {
 
     private static final Key FOLIA_BRAND = Key.key("papermc", "folia");
@@ -53,6 +55,15 @@ public final class WorldLoaderBootstrap implements PluginBootstrap {
                 }
                 if (folia && settings.operational()
                         && !snapshot.startupDisabledWorlds().contains(world.lookupKey())) {
+                    final Path target = worldRoot.resolve(lower(world.dimension())).resolve(lower(world.name()));
+                    try {
+                        WorldStorage.prepareLegacyWorldBlocking(target,
+                                DimensionPack.legacyWorldFolder(worldRoot, world, true));
+                    } catch (final IOException | RuntimeException exception) {
+                        context.getLogger().error("Could not prepare the legacy import of " + world.id(), exception);
+                        pack.disable(world);
+                        continue;
+                    }
                     pack.enable(world);
                 } else {
                     pack.disable(world);

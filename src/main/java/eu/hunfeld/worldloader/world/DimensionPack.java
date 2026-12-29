@@ -26,7 +26,7 @@ public final class DimensionPack {
               "pack": {
                 "description": "Dimensions managed by WorldLoader",
                 "min_format": [107, 1],
-                "max_format": 107
+                "max_format": [129, 0]
               }
             }
             """;
@@ -93,6 +93,11 @@ public final class DimensionPack {
 
     @NotNull
     public static Path activeRoot(@NotNull final Path pluginDirectory) throws IOException {
+        return levelDirectory(pluginDirectory).resolve("datapacks").resolve(PACK_NAME);
+    }
+
+    @NotNull
+    public static Path levelDirectory(@NotNull final Path pluginDirectory) throws IOException {
         final Path serverDirectory = pluginDirectory.toAbsolutePath().normalize().getParent().getParent();
         final Path propertiesFile = serverDirectory.resolve("server.properties");
         String levelName = DEFAULT_LEVEL_NAME;
@@ -106,7 +111,19 @@ public final class DimensionPack {
                 levelName = configured;
             }
         }
-        return serverDirectory.resolve(levelName).resolve("datapacks").resolve(PACK_NAME).normalize();
+        return serverDirectory.resolve(levelName).normalize();
+    }
+
+    @NotNull
+    public static Path legacyWorldFolder(@NotNull final Path dimensionRoot, @NotNull final ManagedWorld world,
+                                         final boolean startup) {
+        final Path level = dimensionRoot.getParent();
+        final String namespace = world.dimension().toLowerCase(Locale.ROOT);
+        final String name = world.name().toLowerCase(Locale.ROOT);
+        // Startup migration uses the main level name as a prefix. WorldCreator uses its Bukkit world name.
+        final String legacyName = startup ? level.getFileName() + "_" + namespace + "_" + name
+                : namespace.equals("minecraft") ? name : namespace + "_" + name;
+        return level.resolveSibling(legacyName);
     }
 
     public synchronized void ensureStructure() throws IOException {
@@ -114,10 +131,6 @@ public final class DimensionPack {
         Files.createDirectories(enabledRoot);
         Files.createDirectories(disabledRoot);
         writeAtomically(root.resolve("pack.mcmeta"), PACK_METADATA);
-    }
-
-    public synchronized boolean isEnabled(@NotNull final ManagedWorld world) {
-        return Files.isRegularFile(enabledPath(world), LinkOption.NOFOLLOW_LINKS);
     }
 
     public synchronized void enable(@NotNull final ManagedWorld world) throws IOException {

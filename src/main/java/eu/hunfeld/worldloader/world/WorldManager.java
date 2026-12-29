@@ -45,6 +45,10 @@ public final class WorldManager {
         MISSING,
         IN_USE,
         BLOCKED,
+        IMPORT_SOURCE_MISSING,
+        IMPORT_SOURCE_INVALID,
+        IMPORT_ROOT_INVALID,
+        IMPORT_LOAD_FAILED,
         FAILED,
         EMPTY
     }
@@ -71,6 +75,7 @@ public final class WorldManager {
 
     private static final Pattern VALID_NAME = Pattern.compile("[A-Za-z0-9_-]{1,64}");
     private static final int ENABLED_FIRE_SPREAD_RADIUS = 128;
+    private static final Set<String> BUILTIN_WORLD_NAMES = Set.of("overworld", "the_nether", "the_end");
 
     private final Object registryLock = new Object();
     private final WorldLoader plugin;
@@ -93,6 +98,7 @@ public final class WorldManager {
     private final Set<String> automaticallyDisabled = ConcurrentHashMap.newKeySet();
     private final Set<String> automaticReenableRequested = ConcurrentHashMap.newKeySet();
 
+    private boolean importingLegacyWorld;
     private volatile PluginSettings settings;
     private volatile DimensionPack dimensionPack;
     private volatile boolean ready;
@@ -133,10 +139,6 @@ public final class WorldManager {
 
     public boolean isInitializing() {
         return !ready;
-    }
-
-    public boolean isFolia() {
-        return scheduler.isFolia();
     }
 
     @NotNull
@@ -290,14 +292,14 @@ public final class WorldManager {
                         registerWorld(managed);
                         runtimeLoaded.add(managed.lookupKey());
                         markUsage(managed.lookupKey());
-                        return saveSnapshot().thenApply(saved -> Result.of(Status.SUCCESS, managed));
+                        return saveSnapshot().thenApply(_ -> Result.of(Status.SUCCESS, managed));
                     });
                 })
                 .exceptionally(throwable -> {
                     storage.logFailure(throwable);
                     return Result.of(Status.FAILED, managed);
                 })
-                .whenComplete((ignored, throwable) -> operations.remove(managed.lookupKey()));
+                .whenComplete((_, _) -> operations.remove(managed.lookupKey()));
     }
 
     @NotNull
@@ -323,9 +325,22 @@ public final class WorldManager {
                         storage.logFailure(throwable);
                         return Result.of(Status.FAILED, managed);
                     })
-                    .whenComplete((ignored, throwable) -> operations.remove(managed.lookupKey()));
+                    .whenComplete((_, _) -> operations.remove(managed.lookupKey()));
         }
-        return scheduler.supplyGlobal(() -> loadPaperWorld(managed));
+        synchronized (registryLock) {
+            if (worlds.get(managed.lookupKey()) != managed
+                    || operations.contains("dimension:" + lower(managed.dimension()))
+                    || !operations.add(managed.lookupKey())) {
+                return CompletableFuture.completedFuture(Result.of(Status.FAILED, managed));
+            }
+        }
+        return storage.prepareLegacyWorld(worldPath(managed), DimensionPack.legacyWorldFolder(root, managed, false))
+                .thenCompose(ignored -> scheduler.supplyGlobal(() -> loadPaperWorld(managed)))
+                .exceptionally(throwable -> {
+                    storage.logFailure(throwable);
+                    return Result.of(Status.FAILED, managed);
+                })
+                .whenComplete((_, _) -> operations.remove(managed.lookupKey()));
     }
 
     @NotNull
@@ -349,7 +364,7 @@ public final class WorldManager {
                         if (automatic && (hasPlayers(managed.lookupKey())
                                 || automaticReenableRequested.remove(managed.lookupKey()))) {
                             return enableForNextStartup(managed)
-                                    .thenApply(enabled -> {
+                                    .thenApply(_ -> {
                                         automaticallyDisabled.remove(managed.lookupKey());
                                         return Result.of(Status.IN_USE, managed);
                                     });
@@ -418,12 +433,10 @@ public final class WorldManager {
 
     @NotNull
     public CompletableFuture<Boolean> teleport(@NotNull final Player player, @NotNull final ManagedWorld managed) {
-        return teleportLocation(managed).thenCompose(destination -> {
-            if (destination.isEmpty()) {
-                return CompletableFuture.completedFuture(false);
-            }
-            return scheduler.supplyEntity(player, () -> player.teleportAsync(destination.get())).thenCompose(value -> value);
-        });
+        return teleportLocation(managed).thenCompose(destination -> destination
+                .map(location -> scheduler.supplyEntity(player, () -> player.teleportAsync(location))
+                        .thenCompose(result -> result))
+                .orElseGet(() -> CompletableFuture.completedFuture(false)));
     }
 
     public void playerEnteredWorld(@NotNull final Player player) {
@@ -523,6 +536,111 @@ public final class WorldManager {
     }
 
     @NotNull
+    public CompletableFuture<Result> importLegacyWorld(@NotNull final String sourceName,
+                                                        @NotNull final String requestedDimension,
+                                                        @NotNull final String requestedWorld) {
+        if (!validName(sourceName) || !validName(requestedDimension) || !validName(requestedWorld)) {
+            return CompletableFuture.completedFuture(Result.of(Status.IMPORT_SOURCE_INVALID, sourceName));
+        }
+        final String dimensionKey = lower(requestedDimension);
+        final ManagedWorld managed;
+        synchronized (registryLock) {
+            final String dimension = dimensionCollision(dimensionKey);
+            if (dimension == null) {
+                return CompletableFuture.completedFuture(Result.of(Status.MISSING, requestedDimension));
+            }
+            managed = new ManagedWorld(dimension, requestedWorld, WorldTypeMode.NORMAL);
+            if (settings.isBlocked(dimension, requestedWorld)) {
+                return CompletableFuture.completedFuture(Result.of(Status.BLOCKED, managed));
+            }
+            if (worldCollision(dimension, lower(requestedWorld)) != null
+                    || (dimensionKey.equals("minecraft") && BUILTIN_WORLD_NAMES.contains(lower(requestedWorld)))) {
+                return CompletableFuture.completedFuture(Result.of(Status.ALREADY_EXISTS, managed));
+            }
+            if (importingLegacyWorld || pendingDimensionDeletions.contains(dimensionKey)
+                    || pendingWorldDeletions.contains(managed.lookupKey())
+                    || operations.contains("dimension:" + dimensionKey) || !operations.add(managed.lookupKey())) {
+                return CompletableFuture.completedFuture(Result.of(Status.IN_USE, managed));
+            }
+            importingLegacyWorld = true;
+        }
+
+        final Path pluginDirectory = plugin.getDataFolder().toPath().toAbsolutePath().normalize();
+        final Path source = pluginDirectory.resolve("imports").resolve(sourceName);
+        final Path target = worldPath(managed);
+        final boolean folia = scheduler.isFolia();
+        return scheduler.supplyAsync(() -> {
+                    try {
+                        return root.equals(DimensionPack.levelDirectory(pluginDirectory).resolve("dimensions"));
+                    } catch (final IOException exception) {
+                        throw new CompletionException(exception);
+                    }
+                })
+                .thenCompose(validRoot -> {
+                    if (!validRoot) {
+                        return CompletableFuture.completedFuture(Result.of(Status.IMPORT_ROOT_INVALID, managed));
+                    }
+                    return storage.copyLegacyWorld(source, target, DimensionPack.legacyWorldFolder(root, managed, folia))
+                            .thenCompose(copy -> switch (copy) {
+                                case COPIED -> finishLegacyImport(managed, target, folia);
+                                case SOURCE_MISSING -> CompletableFuture.completedFuture(
+                                        Result.of(Status.IMPORT_SOURCE_MISSING, sourceName));
+                                case SOURCE_INVALID -> CompletableFuture.completedFuture(
+                                        Result.of(Status.IMPORT_SOURCE_INVALID, sourceName));
+                                case TARGET_EXISTS -> CompletableFuture.completedFuture(
+                                        Result.of(Status.ALREADY_EXISTS, managed));
+                            });
+                })
+                .exceptionally(throwable -> {
+                    storage.logFailure(throwable);
+                    return Result.of(Status.FAILED, managed);
+                })
+                .whenComplete((_, _) -> {
+                    synchronized (registryLock) {
+                        operations.remove(managed.lookupKey());
+                        importingLegacyWorld = false;
+                    }
+                });
+    }
+
+    private CompletableFuture<Result> finishLegacyImport(final ManagedWorld managed, final Path target,
+                                                          final boolean folia) {
+        if (!plugin.isOperational() || settings.isBlocked(managed.dimension(), managed.name())) {
+            return storage.deleteDirectory(root, target).thenApply(ignored -> Result.of(Status.BLOCKED, managed));
+        }
+        final String dimensionKey = lower(managed.dimension());
+        final boolean addedDimension;
+        synchronized (registryLock) {
+            addedDimension = dimensions.putIfAbsent(dimensionKey, managed.dimension()) == null;
+            registerWorld(managed);
+        }
+        return saveSnapshot().thenApply(ignored -> Result.of(folia ? Status.RESTART_REQUIRED : Status.SUCCESS, managed))
+                .exceptionallyCompose(throwable -> {
+                    synchronized (registryLock) {
+                        unregisterWorld(managed);
+                        if (addedDimension && worldsIn(managed.dimension()).isEmpty()) {
+                            dimensions.remove(dimensionKey, managed.dimension());
+                        }
+                    }
+                    storage.logFailure(throwable);
+                    return storage.deleteDirectory(root, target).thenApply(ignored -> Result.of(Status.FAILED, managed));
+                })
+                .thenCompose(result -> {
+                    if (result.status() != Status.SUCCESS) {
+                        return CompletableFuture.completedFuture(result);
+                    }
+                    return storage.prepareLegacyWorld(target, DimensionPack.legacyWorldFolder(root, managed, false))
+                            .thenCompose(ignored -> scheduler.supplyGlobal(() -> loadPaperWorld(managed)))
+                            .thenApply(loaded -> loaded.status() == Status.FAILED
+                                    ? Result.of(Status.IMPORT_LOAD_FAILED, managed) : loaded)
+                            .exceptionally(throwable -> {
+                                storage.logFailure(throwable);
+                                return Result.of(Status.IMPORT_LOAD_FAILED, managed);
+                            });
+                });
+    }
+
+    @NotNull
     public CompletableFuture<Result> deleteWorld(@NotNull final ManagedWorld managed) {
         if (settings.isBlocked(managed.dimension(), managed.name())) {
             return CompletableFuture.completedFuture(Result.of(Status.BLOCKED, managed));
@@ -571,7 +689,7 @@ public final class WorldManager {
                         storage.logFailure(throwable);
                         return Result.of(Status.FAILED, managed);
                     })
-                    .whenComplete((ignored, throwable) -> operations.remove(managed.lookupKey()));
+                    .whenComplete((_, _) -> operations.remove(managed.lookupKey()));
         }
         return evacuateAndUnload(List.of(managed), false).thenCompose(evacuated -> {
             if (!evacuated) {
@@ -592,7 +710,7 @@ public final class WorldManager {
         }).exceptionally(throwable -> {
             storage.logFailure(throwable);
             return Result.of(Status.FAILED, managed);
-        }).whenComplete((ignored, throwable) -> operations.remove(managed.lookupKey()));
+        }).whenComplete((_, _) -> operations.remove(managed.lookupKey()));
     }
 
     @NotNull
@@ -606,8 +724,11 @@ public final class WorldManager {
             return CompletableFuture.completedFuture(Result.of(Status.BLOCKED, blocked.get()));
         }
         final String dimensionKey = lower(dimension);
-        if (!operations.add("dimension:" + dimensionKey)) {
-            return CompletableFuture.completedFuture(Result.of(Status.FAILED, dimension));
+        synchronized (registryLock) {
+            if (operations.stream().anyMatch(key -> key.startsWith(dimensionKey + ':'))
+                    || !operations.add("dimension:" + dimensionKey)) {
+                return CompletableFuture.completedFuture(Result.of(Status.IN_USE, dimension));
+            }
         }
         final List<ManagedWorld> contained = worldsIn(dimension);
         if (scheduler.isFolia()) {
@@ -657,7 +778,7 @@ public final class WorldManager {
                         storage.logFailure(throwable);
                         return Result.of(Status.FAILED, dimension);
                     })
-                    .whenComplete((ignored, throwable) -> operations.remove("dimension:" + dimensionKey));
+                    .whenComplete((_, _) -> operations.remove("dimension:" + dimensionKey));
         }
         return evacuateAndUnload(contained, false).thenCompose(evacuated -> {
             if (!evacuated) {
@@ -683,7 +804,7 @@ public final class WorldManager {
         }).exceptionally(throwable -> {
             storage.logFailure(throwable);
             return Result.of(Status.FAILED, dimension);
-        }).whenComplete((ignored, throwable) -> operations.remove("dimension:" + dimensionKey));
+        }).whenComplete((_, _) -> operations.remove("dimension:" + dimensionKey));
     }
 
     @NotNull
@@ -1041,7 +1162,8 @@ public final class WorldManager {
         final List<ManagedWorld> imported = new ArrayList<>();
         synchronized (registryLock) {
             for (final String name : names) {
-                if (!validName(name) || settings.isBlocked(dimension, name)) {
+                if (!validName(name) || settings.isBlocked(dimension, name)
+                        || operations.contains(ManagedWorld.lookupKey(dimension, name))) {
                     continue;
                 }
                 final ManagedWorld managed = new ManagedWorld(dimension, name, type);

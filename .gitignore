@@ -111,3 +111,16 @@ buildNumber.properties
 
 # Common working directory
 run/
+
+# Local Codex and ChatGPT files
+/.codex/
+/.codex-memory/
+/AGENTS.override.md
+/.chatgpt/
+/.chatgpt-memory/
+
+# Local tests and test results
+/src/test/
+/test/
+/tests/
+/test-results/

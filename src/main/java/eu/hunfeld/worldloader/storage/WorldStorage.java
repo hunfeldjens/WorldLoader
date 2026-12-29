@@ -9,11 +9,14 @@ import org.jetbrains.annotations.NotNull;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -21,14 +24,32 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
+import java.util.zip.GZIPInputStream;
 
 public final class WorldStorage {
+
+    public enum LegacyCopy {
+        COPIED, SOURCE_MISSING, SOURCE_INVALID, TARGET_EXISTS
+    }
+
+    private static final String LEGACY_IMPORT = ".worldloader-legacy";
+    private static final String LEGACY_MARKER = ".worldloader-import-id";
+    private static final List<String> LEGACY_DATA_FOLDERS = List.of("region", "entities", "poi", "data");
+    private static final Pattern REGION_FILE = Pattern.compile("r\\.-?[0-9]+\\.-?[0-9]+\\.mca");
+    private static final int MAX_IMPORT_DEPTH = 16;
+    private static final int MAX_LEVEL_DATA_BYTES = 16 * 1024 * 1024;
+    private static final int NBT_COMPOUND_TAG = 10;
+    private static final int REGION_HEADER_BYTES = 8192;
+    private static final long FREE_SPACE_RESERVE = 256L * 1024 * 1024;
+    private static final LinkOption NO_LINKS = LinkOption.NOFOLLOW_LINKS;
 
     public record Snapshot(Set<String> dimensions, List<ManagedWorld> worlds,
                            Set<String> startupDisabledWorlds, Set<String> pendingInitializations,
@@ -214,6 +235,177 @@ public final class WorldStorage {
                 throw new StorageException("Dimension could not be imported: " + dimension, exception);
             }
         }, executor);
+    }
+
+    @NotNull
+    public CompletableFuture<LegacyCopy> copyLegacyWorld(@NotNull final Path source,
+                                                         @NotNull final Path target,
+                                                         @NotNull final Path legacyFolder) {
+        return CompletableFuture.supplyAsync(() -> {
+            rejectSymbolicComponents(source.getParent().getParent(), source);
+            if (Files.notExists(source, NO_LINKS)) {
+                return LegacyCopy.SOURCE_MISSING;
+            }
+            final Path dimensions = target.getParent().getParent();
+            rejectSymbolicComponents(dimensions.getParent(), target);
+            try {
+                if (!Files.isDirectory(source, NO_LINKS)
+                        || !hasLegacyLevelData(source.resolve("level.dat"))
+                        || !hasLegacyRegions(source)) {
+                    return LegacyCopy.SOURCE_INVALID;
+                }
+                if (existsIgnoringCase(target) || existsIgnoringCase(legacyFolder)
+                        || (!Files.exists(target.getParent(), NO_LINKS) && existsIgnoringCase(target.getParent()))) {
+                    return LegacyCopy.TARGET_EXISTS;
+                }
+                Files.createDirectories(target.getParent());
+                final Path temporary = Files.createTempDirectory(target.getParent(), ".worldloader-import-");
+                try {
+                    final Path legacy = Files.createDirectory(temporary.resolve(LEGACY_IMPORT));
+                    final String importId = UUID.randomUUID().toString();
+                    Files.writeString(temporary.resolve(LEGACY_MARKER), importId, StandardOpenOption.CREATE_NEW);
+                    Files.writeString(legacy.resolve(LEGACY_MARKER), importId, StandardOpenOption.CREATE_NEW);
+                    copyImportFile(source.resolve("level.dat"), legacy.resolve("level.dat"));
+                    for (final String folder : LEGACY_DATA_FOLDERS) {
+                        final Path data = source.resolve(folder);
+                        if (!Files.notExists(data, NO_LINKS)) {
+                            copyImportTree(data, legacy.resolve(folder));
+                        }
+                    }
+                    if (existsIgnoringCase(target)) {
+                        return LegacyCopy.TARGET_EXISTS;
+                    }
+                    Files.move(temporary, target);
+                    return LegacyCopy.COPIED;
+                } finally {
+                    deleteDirectoryBlocking(dimensions, temporary);
+                }
+            } catch (final IOException exception) {
+                throw new StorageException("Legacy world could not be copied", exception);
+            }
+        }, executor);
+    }
+
+    @NotNull
+    public CompletableFuture<Void> prepareLegacyWorld(@NotNull final Path target,
+                                                       @NotNull final Path legacyFolder) {
+        return CompletableFuture.runAsync(() -> {
+            try {
+                prepareLegacyWorldBlocking(target, legacyFolder);
+            } catch (final IOException exception) {
+                throw new StorageException("Legacy world could not be prepared for server migration", exception);
+            }
+        }, executor);
+    }
+
+    public static void prepareLegacyWorldBlocking(@NotNull final Path target,
+                                                   @NotNull final Path legacyFolder) throws IOException {
+        final Path marker = target.resolve(LEGACY_MARKER);
+        if (Files.notExists(marker, NO_LINKS)) {
+            return;
+        }
+        rejectSymbolicComponents(target.getParent().getParent().getParent(), marker);
+        final Path staged = target.resolve(LEGACY_IMPORT);
+        if (!Files.notExists(staged, NO_LINKS)) {
+            if (!Files.isDirectory(staged, NO_LINKS) || hasMismatchedImportMarkers(marker, staged)) {
+                throw new IOException("Invalid staged legacy world: " + target);
+            }
+            if (existsIgnoringCase(legacyFolder)) {
+                throw new IOException("Legacy migration folder already exists: " + legacyFolder);
+            }
+            Files.move(staged, legacyFolder);
+        } else if (existsIgnoringCase(legacyFolder)) {
+            if (!Files.isDirectory(legacyFolder, NO_LINKS) || hasMismatchedImportMarkers(marker, legacyFolder)) {
+                throw new IOException("Legacy migration folder already exists: " + legacyFolder);
+            }
+        } else if (hasLegacyRegions(target)) {
+            Files.delete(marker);
+        } else {
+            throw new IOException("Legacy migration data is missing: " + target);
+        }
+    }
+
+    private static boolean hasMismatchedImportMarkers(final Path marker, final Path folder) throws IOException {
+        final Path folderMarker = folder.resolve(LEGACY_MARKER);
+        return !Files.isRegularFile(marker, NO_LINKS) || !Files.isRegularFile(folderMarker, NO_LINKS)
+                || Files.size(marker) != 36 || Files.size(folderMarker) != 36
+                || Files.mismatch(marker, folderMarker) != -1;
+    }
+
+    private static boolean existsIgnoringCase(final Path target) throws IOException {
+        if (Files.notExists(target.getParent(), NO_LINKS)) {
+            return false;
+        }
+        try (Stream<Path> paths = Files.list(target.getParent())) {
+            final String name = target.getFileName().toString();
+            return paths.anyMatch(path -> path.getFileName().toString().equalsIgnoreCase(name));
+        }
+    }
+
+    private static boolean hasLegacyRegions(final Path world) throws IOException {
+        final Path regions = world.resolve("region");
+        if (!Files.isDirectory(regions, NO_LINKS)) {
+            return false;
+        }
+        try (Stream<Path> paths = Files.list(regions)) {
+            for (final Path path : (Iterable<Path>) paths::iterator) {
+                if (REGION_FILE.matcher(path.getFileName().toString()).matches()
+                        && Files.isRegularFile(path, NO_LINKS) && Files.size(path) > REGION_HEADER_BYTES) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    private static boolean hasLegacyLevelData(final Path levelData) {
+        if (!Files.isRegularFile(levelData, NO_LINKS)) {
+            return false;
+        }
+        try (var file = Files.newInputStream(levelData, NO_LINKS);
+             var input = new GZIPInputStream(file)) {
+            return input.read() == NBT_COMPOUND_TAG && input.skip(MAX_LEVEL_DATA_BYTES) < MAX_LEVEL_DATA_BYTES;
+        } catch (final IOException exception) {
+            return false;
+        }
+    }
+
+    private static void copyImportTree(final Path source, final Path target) throws IOException {
+        if (!Files.isDirectory(source, NO_LINKS)) {
+            throw new IOException("Invalid world data directory: " + source);
+        }
+        Files.walkFileTree(source, Set.of(), MAX_IMPORT_DEPTH, new SimpleFileVisitor<>() {
+            @Override
+            public @NotNull FileVisitResult preVisitDirectory(@NotNull final Path directory,
+                                                            @NotNull final BasicFileAttributes attributes)
+                    throws IOException {
+                Files.createDirectory(target.resolve(source.relativize(directory)));
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public @NotNull FileVisitResult visitFile(@NotNull final Path file,
+                                                    @NotNull final BasicFileAttributes attributes)
+                    throws IOException {
+                if (!attributes.isRegularFile()) {
+                    throw new IOException("Unsupported world data entry: " + file);
+                }
+                copyImportFile(file, target.resolve(source.relativize(file)));
+                return FileVisitResult.CONTINUE;
+            }
+        });
+    }
+
+    private static void copyImportFile(final Path source, final Path target) throws IOException {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new IOException("World copy was interrupted");
+        }
+        if (Files.size(source) > Files.getFileStore(target.getParent()).getUsableSpace() - FREE_SPACE_RESERVE) {
+            throw new IOException("Insufficient free disk space for world import");
+        }
+        try (var input = Files.newInputStream(source, NO_LINKS)) {
+            Files.copy(input, target);
+        }
     }
 
     @NotNull

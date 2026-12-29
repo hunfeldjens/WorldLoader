@@ -55,7 +55,7 @@ permissions:
     description: Allows unloading every world in a dimension.
     default: false
   worldloader.import:
-    description: Allows importing copied dimensions.
+    description: Allows importing copied dimensions and legacy worlds.
     default: false
   worldloader.delete.world:
     description: Allows permanently deleting worlds.

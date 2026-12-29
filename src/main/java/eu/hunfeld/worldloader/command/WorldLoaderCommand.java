@@ -326,6 +326,10 @@ public final class WorldLoaderCommand implements BasicCommand {
         if (rejectMissingPermission(sender, "worldloader.import")) {
             return;
         }
+        if (args.length >= 2 && args[1].equalsIgnoreCase("world")) {
+            handleLegacyImport(sender, args);
+            return;
+        }
         if (args.length < 3 || args.length > 4 || !args[1].equalsIgnoreCase("dimension")) {
             plugin.messages().sendHelp(sender);
             return;
@@ -358,6 +362,43 @@ public final class WorldLoaderCommand implements BasicCommand {
                         plugin.messages().text("dimension", result.actualName()));
                 default -> plugin.messages().send(sender, "storage-error");
             }
+        }));
+    }
+
+    private void handleLegacyImport(final CommandSender sender, final String[] args) {
+        if (args.length != 4) {
+            plugin.messages().send(sender, "import-world-usage");
+            return;
+        }
+        final String sourceName = args[2];
+        if (rejectInvalidName(sender, sourceName)) {
+            return;
+        }
+        final String[] target = manager.splitId(args[3]);
+        if (target == null) {
+            plugin.messages().send(sender, "import-world-usage");
+            return;
+        }
+        if (rejectBlocked(sender, target[0], target[1])) {
+            return;
+        }
+        manager.importLegacyWorld(sourceName, target[0], target[1]).thenAccept(result -> respond(sender, () -> {
+            final String message = switch (result.status()) {
+                case SUCCESS, ALREADY_LOADED -> "import-world-complete";
+                case RESTART_REQUIRED -> "import-world-restart";
+                case MISSING -> "dimension-missing";
+                case IN_USE -> "import-world-busy";
+                case ALREADY_EXISTS -> "import-world-target-exists";
+                case BLOCKED -> "blacklisted";
+                case IMPORT_SOURCE_MISSING -> "import-world-source-missing";
+                case IMPORT_SOURCE_INVALID -> "import-world-source-invalid";
+                case IMPORT_ROOT_INVALID -> "import-world-root-invalid";
+                case IMPORT_LOAD_FAILED -> "import-world-load-failed";
+                default -> "storage-error";
+            };
+            plugin.messages().send(sender, message, plugin.messages().text("world", result.actualName()),
+                    plugin.messages().text("dimension", target[0]), plugin.messages().text("source", sourceName),
+                    plugin.messages().text("name", result.actualName()));
         }));
     }
 
@@ -661,7 +702,8 @@ public final class WorldLoaderCommand implements BasicCommand {
                     values.add("universum");
                     yield matching(args[1], values);
                 }
-                case "import" -> matching(args[1], List.of("dimension"));
+                case "import" -> sender.hasPermission("worldloader.import")
+                        ? matching(args[1], List.of("dimension", "world")) : List.of();
                 default -> List.of();
             };
         }
@@ -684,6 +726,10 @@ public final class WorldLoaderCommand implements BasicCommand {
         }
         if (args.length == 4 && root.equals("import") && args[1].equalsIgnoreCase("dimension")) {
             return matching(args[3], WORLD_TYPES);
+        }
+        if (args.length == 4 && root.equals("import") && args[1].equalsIgnoreCase("world")
+                && sender.hasPermission("worldloader.import")) {
+            return matching(args[3], manager.visibleDimensions().stream().map(dimension -> dimension + ':').toList());
         }
         return List.of();
     }
